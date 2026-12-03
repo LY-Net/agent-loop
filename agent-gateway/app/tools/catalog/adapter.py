@@ -146,18 +146,27 @@ class MCPToolAdapter:
     # =====================================================
 
     def _build_handler(
-        self,
-        server_url: str,
-        transport: str,
-        tool_name: str,
-        authentication_ref: str | None = None,
+            self,
+            server_url: str,
+            transport: str,
+            tool_name: str,
+            authentication_ref: str | None = None,
     ):
+        """
+        构建通用 MCP Handler。
+
+        将参数模型转换为字典，调用远程 MCP 工具，
+        并将 MCP Provider 的标准化结果原样返回。
+
+        注意：
+        必须 return result，否则 Dispatcher 收到 None，
+        会将一次成功的远程调用误判为返回值类型错误。
+        """
 
         async def handler(
-            input_data: BaseModel,
-            context: Any,
+                input_data: BaseModel,
+                context: Any,
         ) -> Dict[str, Any]:
-
             arguments = input_data.model_dump(
                 exclude_none=True
             )
@@ -169,6 +178,8 @@ class MCPToolAdapter:
                 transport=transport,
                 authentication_ref=authentication_ref,
             )
+
+            return result
 
         return handler
 

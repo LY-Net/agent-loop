@@ -359,24 +359,59 @@ class ToolDispatcher:
         # H. 处理候选歧义
         # ----------------------------------------------------
 
-        if len(candidates) > 1:
+        # ----------------------------------------------------
+        # H. 候选排序与选择
+        # ----------------------------------------------------
 
-            descriptions = [
-                {
-                    "kind": item["kind"],
-                    "name": item["name"],
-                    "tool_id": item["tool_id"],
-                    "rrf_score": item["rrf_score"],
-                }
-                for item in candidates
-            ]
-
+        # 内置工具与 MCP 工具来自不同的匹配体系，
+        # 暂时不将两类候选的分数直接混合比较。
+        if len(builtin_candidates) > 0 and len(mcp_candidates) > 0:
             raise ValueError(
-                "工具发现存在歧义，需要进一步确认。"
-                f" 候选工具：{descriptions}"
+                "同时发现内置工具和 MCP 工具候选，"
+                "需要进一步判断工具来源"
             )
 
-        selected = candidates[0]
+        if len(candidates) > 1:
+
+            # MCP Discovery 已经通过 RRF 完成融合排序。
+            # 这里按 RRF 得分降序排列。
+            candidates.sort(
+                key=lambda item: (
+                    item["rrf_score"]
+                    if item["rrf_score"] is not None
+                    else float("-inf")
+                ),
+                reverse=True,
+            )
+
+            first = candidates[0]
+            second = candidates[1]
+
+            first_score = first["rrf_score"]
+            second_score = second["rrf_score"]
+
+            # RRF 分数相同或极其接近时，不盲目选择。
+            score_gap = first_score - second_score
+
+            if score_gap <= 0.0001:
+                descriptions = [
+                    {
+                        "name": item["name"],
+                        "tool_id": item["tool_id"],
+                        "rrf_score": item["rrf_score"],
+                    }
+                    for item in candidates[:5]
+                ]
+
+                raise ValueError(
+                    "工具发现结果过于接近，无法可靠确定目标工具。"
+                    f" 候选工具：{descriptions}"
+                )
+
+            selected = first
+
+        else:
+            selected = candidates[0]
 
         # ----------------------------------------------------
         # I. 返回唯一候选

@@ -34,9 +34,26 @@ class ToolDiscoveryRepository:
 
     @staticmethod
     def _base_filters(
-        provider_types: list,
-        capabilities: list[str],
+            provider_types: list,
+            capabilities: list[str],
     ) -> list:
+        """
+        构建工具发现的基础过滤条件。
+
+        capabilities 在这里不作为硬过滤条件。
+
+        原因：
+        1. 外部 MCP 工具不一定提供 capabilities 标签。
+        2. 意图识别生成的能力标签不一定与外部工具标签完全一致。
+        3. 如果使用 JSONB contains 严格过滤，可能将语义相关工具全部排除。
+
+        当前策略：
+        - status：硬过滤，只允许 active 工具。
+        - provider_types：硬过滤，限制工具来源。
+        - capabilities：交给关键词检索辅助匹配，不作为硬过滤。
+        - query：通过向量检索和关键词检索发现工具。
+        """
+
         filters = [
             CatalogTool.status == "active",
         ]
@@ -48,11 +65,6 @@ class ToolDiscoveryRepository:
                         provider_types
                     )
                 )
-            )
-
-        if capabilities:
-            filters.append(
-                CatalogTool.capabilities.contains(capabilities)
             )
 
         return filters
