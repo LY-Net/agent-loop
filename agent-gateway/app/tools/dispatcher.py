@@ -453,6 +453,42 @@ class ToolDispatcher:
 
         return arguments
 
+    @staticmethod
+    def _remove_null_optional_arguments(
+        arguments: dict[str, Any],
+        tool: Any,
+    ) -> dict[str, Any]:
+        """
+        删除非必填字段中值为 None 的参数。
+
+        MCP JSON Schema 中：
+        - required 字段不能随意删除。
+        - 非 required 字段可以不传。
+        - 非必填字段显式传 None，可能导致 Pydantic
+          将 None 当成实际值进行类型校验并失败。
+
+        因此只删除非必填字段的 None，不影响必填字段校验。
+        """
+
+        model_fields = tool.input_model.model_fields
+
+        normalized = {}
+
+        for key, value in arguments.items():
+
+            field_info = model_fields.get(key)
+
+            if (
+                value is None
+                and field_info is not None
+                and not field_info.is_required()
+            ):
+                continue
+
+            normalized[key] = value
+
+        return normalized
+
     # ========================================================
     # 6. 检查工具执行确认
     # ========================================================
@@ -545,6 +581,13 @@ class ToolDispatcher:
         # C. 提取原始参数
         raw_arguments = self._resolve_arguments(step)
 
+        # 删除非必填参数中的 None，避免无意义的空值
+        # 进入 Pydantic 类型校验。
+        raw_arguments = self._remove_null_optional_arguments(
+            raw_arguments,
+            tool,
+        )
+
         # D. 先尝试直接校验
         try:
             validated_arguments = tool.validate_input(
@@ -570,6 +613,25 @@ class ToolDispatcher:
                     user_request=user_request,
                     raw_arguments=raw_arguments,
                     tool=tool,
+                )
+            )
+
+            # 模型可能仍然返回可选字段的 null。
+            # 在最终校验前再次清理，保证参数符合工具 Schema。
+            resolved_arguments = (
+                await self.argument_resolver.resolve(
+                    user_request=user_request,
+                    raw_arguments=raw_arguments,
+                    tool=tool,
+                )
+            )
+
+            # 模型可能仍然返回可选字段的 null。
+            # 在最终校验前再次清理，保证参数符合工具 Schema。
+            resolved_arguments = (
+                self._remove_null_optional_arguments(
+                    resolved_arguments,
+                    tool,
                 )
             )
 

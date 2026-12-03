@@ -55,6 +55,7 @@ from app.tools.dispatcher import ToolDispatcher
 from app.tools.registry import ToolRegistry, tool_registry
 from app.tools.catalog.runtime import create_tool_runtime
 
+from app.executor.tool_loop import ToolLoopHandler
 
 def utc_now():
     return datetime.now(timezone.utc)
@@ -90,9 +91,16 @@ class AgentService:
             registry=tool_registry,
         )
 
+        # TOOL_CALL 使用通用 Agent Loop。
+        # 第一次调用由 Planner 提供，后续调用由 Agent 自主决策。
+        tool_loop_handler = ToolLoopHandler(
+            dispatcher=dispatcher,
+            max_tool_calls=5,
+        )
+
         handler_registry.register(
             StepType.TOOL_CALL,
-            dispatcher.handle_step,
+            tool_loop_handler.handle,
         )
 
         # LLM_GENERATION Handler。

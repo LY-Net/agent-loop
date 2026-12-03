@@ -159,6 +159,30 @@ class LLMGenerationHandler:
             context,
         )
 
+        # Agent Loop 要求澄清时，直接返回澄清问题。
+        # 不再让最终回答模型把澄清请求误当成普通查询结果。
+        for item in dependency_outputs:
+            output = item.get("output", {})
+
+            if output.get("loop_status") == "need_clarification":
+                question = output.get(
+                    "clarification_question",
+                    "需要进一步确认您的需求。",
+                )
+
+                return {
+                    "answer": question,
+                    "model": "agent-loop",
+                    "usage": {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                    },
+                    "finish_reason": "clarification",
+                    "source_data": dependency_outputs,
+                }
+
+
         # 2. 获取用户原始问题。
         user_input = context.user_input or ""
 
