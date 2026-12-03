@@ -198,7 +198,8 @@ class CatalogToolCreate(BaseModel):
 
     description: str = Field(
         default="",
-        max_length=2000,
+        max_length=20000,
+        description="工具完整描述，允许较长的 MCP 工具说明",
     )
 
     capabilities: list[str] = Field(

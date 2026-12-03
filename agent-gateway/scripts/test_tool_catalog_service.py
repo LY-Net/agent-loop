@@ -1,8 +1,23 @@
 
+"""
+Tool Catalog Server Lifecycle Test
+
+测试内容：
+1. 注册 MCP Server，初始状态为 PENDING。
+2. 连接成功后，状态更新为 CONNECTED。
+3. MCP 同步失败后，状态更新为 ERROR。
+4. 断开连接后，状态更新为 DISCONNECTED。
+
+注意：
+本测试只验证 Server 生命周期。
+真实 MCP 工具同步和 Embedding 持久化由独立集成测试负责。
+"""
+
 import asyncio
-import uuid
 from types import SimpleNamespace
-from typing import Any
+from unittest.mock import AsyncMock
+
+from app.embedding.spaces.service import EmbeddingSpaceService
 
 from app.tools.catalog.schemas import (
     ToolProviderType,
@@ -12,26 +27,44 @@ from app.tools.catalog.schemas import (
 from app.tools.catalog.service import ToolCatalogService
 
 
-# ============================================================
-# Mock Repository
-# 模拟数据库行为，验证 Service 是否通过 server_id 获取配置
-# ============================================================
+class FakeTransaction:
+    """模拟 SQLAlchemy AsyncSession.begin() 事务上下文。"""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        return False
+
+
+class FakeSession:
+    """只模拟本测试所需的 Session 接口。"""
+
+    def begin(self):
+        return FakeTransaction()
+
+    def in_transaction(self):
+        return False
+
+    async def rollback(self):
+        return None
+
 
 class MockToolCatalogRepository:
+    """模拟 Tool Catalog Repository。"""
 
     def __init__(self):
+        self.session = FakeSession()
         self.servers = {}
-        self.synced_tools = {}
-        self.server_status = {}
 
-    async def get_server_by_name(self, name: str):
+    async def get_server_by_name(self, name):
         for server in self.servers.values():
             if server.name == name:
                 return server
         return None
 
     async def create_server(self, data):
-        server_id = str(uuid.uuid4())
+        server_id = "test-server-001"
 
         server = SimpleNamespace(
             server_id=server_id,
@@ -45,94 +78,50 @@ class MockToolCatalogRepository:
         )
 
         self.servers[server_id] = server
-        self.server_status[server_id] = ToolServerStatus.PENDING
-
         return server
 
-    async def get_server(self, server_id: str):
+    async def get_server(self, server_id):
         return self.servers.get(server_id)
 
-    async def update_server_status(self, server_id: str, status):
-        if server_id not in self.servers:
-            raise ValueError("Server 不存在")
+    async def update_server_status(self, server_id, status):
+        server = self.servers.get(server_id)
 
-        self.server_status[server_id] = status
-        self.servers[server_id].status = status
+        if server is None:
+            raise ValueError("Tool Server 不存在")
+
+        server.status = status
         return True
 
-    async def sync_server_tools(self, server_id: str, tools):
-        self.synced_tools[server_id] = tools
 
-        return {
-            "created": len(tools),
-            "updated": 0,
-            "unavailable": 0,
-        }
-
-
-# ============================================================
-# Mock MCP Provider
-# 模拟 MCP Server 返回的 tools/list 结果
-# ============================================================
-
-class MockMCPProvider:
-
-    def __init__(self):
-        self.called_urls = []
-
-    async def list_tools(self, server_url: str) -> list[dict[str, Any]]:
-        self.called_urls.append(server_url)
-
-        return [
-            {
-                "name": "query_sales",
-                "description": "查询销售数据",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "region": {
-                            "type": "string",
-                            "description": "地区",
-                        }
-                    },
-                    "required": ["region"],
-                },
-            },
-            {
-                "name": "query_customers",
-                "description": "查询客户数据",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "customer_id": {
-                            "type": "string",
-                        }
-                    },
-                },
-            },
-        ]
-
-
-# ============================================================
-# Test
-# ============================================================
-
-async def test_config_driven_mcp_server():
-
+def build_service():
     repository = MockToolCatalogRepository()
-    provider = MockMCPProvider()
+
+    embedding_space_service = AsyncMock(
+        spec=EmbeddingSpaceService
+    )
+
+    provider = AsyncMock()
 
     service = ToolCatalogService(
         repository=repository,
+        embedding_space_service=embedding_space_service,
         provider=provider,
     )
 
-    # 测试配置：URL 只存在于注册配置中，不写入 Service
+    return service, repository
+
+
+async def test_server_lifecycle():
+
+    print("\n========== TOOL SERVER LIFECYCLE TEST ==========")
+
+    service, repository = build_service()
+
     config = ToolServerCreate(
         name="test-mcp-server",
         provider_type=ToolProviderType.MCP,
         server_url="http://127.0.0.1:9000/mcp",
-        description="配置驱动测试 MCP Server",
+        description="Server 生命周期测试",
         authentication_ref=None,
         connection_config={},
     )
@@ -142,61 +131,63 @@ async def test_config_driven_mcp_server():
     # --------------------------------------------------------
 
     server = await service.register_server(config)
-
     server_id = server.server_id
 
-    assert server_id in repository.servers
+    assert server.status == ToolServerStatus.PENDING
 
-    # 注册时不应该调用 MCP Provider
-    assert len(provider.called_urls) == 0
-
-    print("[PASS] Server 注册成功，注册过程没有建立连接")
+    print("[PASS] Server 注册成功，初始状态为 PENDING")
 
     # --------------------------------------------------------
-    # 2. 根据 server_id 连接
+    # 2. 模拟同步成功
     # --------------------------------------------------------
+
+    service.sync_server_tools = AsyncMock(
+        return_value={
+            "created": 2,
+            "updated": 0,
+            "unavailable": 0,
+            "embedding_count": 2,
+            "deleted_embedding_count": 0,
+        }
+    )
 
     result = await service.connect_server(server_id)
 
     assert result["success"] is True
-
-    # Provider 使用的是数据库中保存的 URL
-    assert provider.called_urls == [
-        repository.servers[server_id].server_url
-    ]
-
-    print("[PASS] connect_server 根据 server_id 自动读取配置")
-
-    # --------------------------------------------------------
-    # 3. 检查工具同步结果
-    # --------------------------------------------------------
-
-    tools = repository.synced_tools[server_id]
-
-    assert len(tools) == 2
-
-    tool_names = {tool.name for tool in tools}
-
-    assert tool_names == {
-        "query_sales",
-        "query_customers",
-    }
-
-    print("[PASS] MCP 工具自动发现并同步到 Catalog")
-
-    # --------------------------------------------------------
-    # 4. 检查连接状态
-    # --------------------------------------------------------
+    assert result["status"] == ToolServerStatus.CONNECTED.value
 
     assert (
-        repository.server_status[server_id]
+        repository.servers[server_id].status
         == ToolServerStatus.CONNECTED
     )
 
-    print("[PASS] Server 状态更新为 CONNECTED")
+    service.sync_server_tools.assert_awaited_once_with(server_id)
+
+    print("[PASS] 同步成功后 Server 状态为 CONNECTED")
 
     # --------------------------------------------------------
-    # 5. 断开 Server
+    # 3. 模拟同步失败
+    # --------------------------------------------------------
+
+    service.sync_server_tools = AsyncMock(
+        side_effect=RuntimeError("模拟 MCP 连接失败")
+    )
+
+    try:
+        await service.connect_server(server_id)
+        raise AssertionError("预期连接失败，但调用成功")
+    except RuntimeError as exc:
+        assert str(exc) == "模拟 MCP 连接失败"
+
+    assert (
+        repository.servers[server_id].status
+        == ToolServerStatus.ERROR
+    )
+
+    print("[PASS] 同步失败后 Server 状态为 ERROR")
+
+    # --------------------------------------------------------
+    # 4. 断开 Server
     # --------------------------------------------------------
 
     disconnected = await service.disconnect_server(server_id)
@@ -204,14 +195,14 @@ async def test_config_driven_mcp_server():
     assert disconnected is True
 
     assert (
-        repository.server_status[server_id]
+        repository.servers[server_id].status
         == ToolServerStatus.DISCONNECTED
     )
 
-    print("[PASS] Server 状态更新为 DISCONNECTED")
+    print("[PASS] Server 断开后状态为 DISCONNECTED")
 
     print("\n========== ALL TESTS PASSED ==========")
 
 
 if __name__ == "__main__":
-    asyncio.run(test_config_driven_mcp_server())
+    asyncio.run(test_server_lifecycle())

@@ -4,40 +4,34 @@ MCP Provider
 
 基于 MCP Python SDK 实现远程 MCP Server 接入。
 
-当前使用：
-Streamable HTTP Transport
-
-实现能力：
-1. 通过 Server URL 连接 MCP Server。
-2. 自动初始化 MCP 会话。
-3. 获取 MCP Server 提供的工具列表。
-4. 调用远程 MCP 工具。
-5. 将 MCP 原生响应转换为统一 Python 数据结构。
-
-当前版本暂时不处理认证凭证。
-后续通过 CredentialResolver 注入认证信息，
-避免在代码或数据库中保存明文 Token。
+支持：
+1. Streamable HTTP。
+2. SSE（无认证模式，保持原有兼容性）。
+3. Authorization Bearer Token。
+4. 自动初始化 MCP Session。
+5. 工具列表发现和远程调用。
+6. MCP 响应统一转换。
 """
 
+from contextlib import asynccontextmanager
 from typing import Any
+
+import httpx2
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.client.sse import sse_client
 
 from app.tools.providers.base import BaseToolProvider
-from mcp.client.sse import sse_client
+from app.tools.providers.credentials import credential_resolver
+
 
 class MCPProvider(BaseToolProvider):
     """远程 MCP Server Provider。"""
 
     @staticmethod
     def _validate_url(server_url: str) -> None:
-        """
-        校验 MCP Server URL。
-
-        目前只接受 HTTP 和 HTTPS。
-        生产环境建议使用 HTTPS。
-        """
+        """校验 MCP Server URL。"""
 
         if not server_url:
             raise ValueError("MCP Server URL 不能为空")
@@ -49,15 +43,8 @@ class MCPProvider(BaseToolProvider):
 
     @staticmethod
     def _normalize_tool(tool: Any) -> dict[str, Any]:
-        """
-        将 MCP SDK 返回的 Tool 对象转换为 Gateway 统一格式。
+        """将 MCP Tool 对象转换为 Gateway 统一格式。"""
 
-        兼容 SDK 不同版本的字段命名：
-        - input_schema
-        - inputSchema
-        """
-
-        # 兼容 Pydantic 模型和普通字典
         if isinstance(tool, dict):
             name = tool.get("name")
             description = tool.get("description")
@@ -69,7 +56,6 @@ class MCPProvider(BaseToolProvider):
         else:
             name = getattr(tool, "name", None)
             description = getattr(tool, "description", None)
-
             input_schema = (
                 getattr(tool, "input_schema", None)
                 or getattr(tool, "inputSchema", None)
@@ -87,32 +73,25 @@ class MCPProvider(BaseToolProvider):
 
     @staticmethod
     def _normalize_result(result: Any) -> dict[str, Any]:
-        """
-        将 MCP CallToolResult 转换为统一结果格式。
-        """
+        """将 MCP CallToolResult 转换为统一结果格式。"""
 
         if isinstance(result, dict):
             structured_content = (
-                    result.get("structured_content")
-                    or result.get("structuredContent")
+                result.get("structured_content")
+                or result.get("structuredContent")
             )
-
             content = result.get("content", [])
-
             is_error = (
                 result.get("is_error")
                 if "is_error" in result
                 else result.get("isError", False)
             )
-
         else:
             structured_content = (
-                    getattr(result, "structured_content", None)
-                    or getattr(result, "structuredContent", None)
+                getattr(result, "structured_content", None)
+                or getattr(result, "structuredContent", None)
             )
-
             content = getattr(result, "content", [])
-
             is_error = getattr(
                 result,
                 "is_error",
@@ -126,28 +105,98 @@ class MCPProvider(BaseToolProvider):
             "is_error": bool(is_error),
         }
 
+    @asynccontextmanager
+    async def _create_transport(
+        self,
+        server_url: str,
+        transport: str,
+        authentication_ref: str | None = None,
+    ):
+        """
+        创建 MCP Transport。
+
+        Streamable HTTP：
+            使用 httpx2.AsyncClient 注入认证 Header。
+
+        SSE：
+            保留原有无认证连接方式。
+            当前不支持 SSE 认证。
+        """
+
+        credential = credential_resolver.resolve(
+            authentication_ref
+        )
+
+        if transport == "streamable_http":
+
+            headers = {}
+
+            if credential:
+                headers["Authorization"] = (
+                    f"Bearer {credential}"
+                )
+
+            if headers:
+                # 使用 httpx2，而不是标准 httpx。
+                # 当前 MCP SDK 的 streamable_http_client
+                # 要求接收 httpx2.AsyncClient。
+                async with httpx2.AsyncClient(
+                    headers=headers,
+                    trust_env=False,
+                ) as http_client:
+
+                    async with streamable_http_client(
+                        server_url,
+                        http_client=http_client,
+                    ) as streams:
+                        yield streams
+            else:
+                async with streamable_http_client(
+                    server_url
+                ) as streams:
+                    yield streams
+
+            return
+
+        if transport == "sse":
+
+            if credential:
+                raise ValueError(
+                    "当前 MCP Provider 暂不支持 SSE 认证，"
+                    "请将该 Server 配置为 streamable_http"
+                )
+
+            async with sse_client(server_url) as streams:
+                yield streams
+
+            return
+
+        raise ValueError(
+            f"不支持的 MCP 传输协议: {transport}"
+        )
+
     async def list_tools(
-            self,
-            server_url: str,
-            transport: str = "streamable_http",
+        self,
+        server_url: str,
+        transport: str = "streamable_http",
+        authentication_ref: str | None = None,
     ) -> list[dict[str, Any]]:
-        """
-        获取 MCP Server 暴露的工具列表。
-        根据 transport 选择对应的 MCP 传输协议。
-        """
+        """获取 MCP Server 暴露的工具列表。"""
 
         self._validate_url(server_url)
 
         try:
             async with self._create_transport(
-                    server_url,
-                    transport,
+                server_url,
+                transport,
+                authentication_ref,
             ) as (read_stream, write_stream):
 
                 async with ClientSession(
-                        read_stream,
-                        write_stream,
+                    read_stream,
+                    write_stream,
                 ) as session:
+
                     await session.initialize()
 
                     result = await session.list_tools()
@@ -158,37 +207,38 @@ class MCPProvider(BaseToolProvider):
                     ]
 
         except Exception as exc:
-
+            # 不在异常中输出认证凭证。
             raise RuntimeError(
-                f"MCP 工具发现失败，"
+                "MCP 工具发现失败，"
                 f"Server URL: {server_url}，"
                 f"Transport: {transport}，"
                 f"原因: {exc}"
             ) from exc
 
     async def call_tool(
-            self,
-            server_url: str,
-            tool_name: str,
-            arguments: dict[str, Any],
-            transport: str = "streamable_http",
+        self,
+        server_url: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        transport: str = "streamable_http",
+        authentication_ref: str | None = None,
     ) -> dict[str, Any]:
-        """
-        调用 MCP Server 上的指定工具。
-        """
+        """调用 MCP Server 上的指定工具。"""
 
         self._validate_url(server_url)
 
         try:
             async with self._create_transport(
-                    server_url,
-                    transport,
+                server_url,
+                transport,
+                authentication_ref,
             ) as (read_stream, write_stream):
 
                 async with ClientSession(
-                        read_stream,
-                        write_stream,
+                    read_stream,
+                    write_stream,
                 ) as session:
+
                     await session.initialize()
 
                     result = await session.call_tool(
@@ -200,34 +250,13 @@ class MCPProvider(BaseToolProvider):
 
         except Exception as exc:
             raise RuntimeError(
-                f"MCP 工具调用失败，"
+                "MCP 工具调用失败，"
                 f"Server URL: {server_url}，"
                 f"Tool: {tool_name}，"
                 f"Transport: {transport}，"
                 f"原因: {exc}"
             ) from exc
 
-
-    def _create_transport(self, server_url: str, transport: str):
-        """
-        根据 MCP Server 配置选择传输协议。
-
-        sse:
-            传统 SSE 协议，连接 /sse 端点。
-
-        streamable_http:
-            新版 Streamable HTTP 协议，通常连接 /mcp 端点。
-        """
-
-        if transport == "sse":
-            return sse_client(server_url)
-
-        if transport == "streamable_http":
-            return streamable_http_client(server_url)
-
-        raise ValueError(
-            f"不支持的 MCP 传输协议: {transport}"
-        )
 
 # 全局 MCP Provider 实例
 mcp_provider = MCPProvider()

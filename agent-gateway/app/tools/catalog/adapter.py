@@ -1,6 +1,27 @@
 
+"""
+MCP Tool Adapter
+
+职责：
+1. 根据 tool_id 从 Tool Catalog 加载完整工具定义。
+2. 检查工具状态和所属 Server 状态。
+3. 将 JSON Schema 转换为 Pydantic 参数模型。
+4. 构建通用 MCP Handler。
+5. 注册到当前请求的 ToolRegistry。
+
+注意：
+不为每一个 MCP 工具编写独立 Python Handler。
+不把所有 MCP 工具预先加载到 Registry。
+"""
+
 from typing import Any, Dict, Type
-from pydantic import BaseModel, Field, create_model, ConfigDict
+
+from pydantic import (
+    BaseModel,
+    Field,
+    create_model,
+    ConfigDict,
+)
 
 from app.tools.schemas import ToolDefinition
 from app.tools.registry import ToolRegistry
@@ -8,18 +29,6 @@ from app.tools.catalog.service import ToolCatalogService
 
 
 class MCPToolAdapter:
-    """
-    动态 MCP 工具适配器。
-
-    职责：
-    1. 从 Tool Catalog 加载工具定义
-    2. 根据 JSON Schema 动态创建 Pydantic 参数模型
-    3. 创建通用 MCP Handler
-    4. 将工具注册到 ToolRegistry
-
-    注意：
-    不为每一个 MCP 工具编写独立的 Python Handler。
-    """
 
     def __init__(
         self,
@@ -36,24 +45,22 @@ class MCPToolAdapter:
     # =====================================================
 
     @staticmethod
-    def _resolve_python_type(schema: Dict[str, Any]) -> Type:
-        """
-        将 JSON Schema 的基础类型转换成 Python 类型。
+    def _resolve_python_type(
+        schema: Dict[str, Any],
+    ) -> Type:
 
-        第一版支持：
-        - string
-        - integer
-        - number
-        - boolean
-        - object
-        - array
-        """
-
-        schema_type = schema.get("type", "string")
+        schema_type = schema.get(
+            "type",
+            "string",
+        )
 
         if isinstance(schema_type, list):
             schema_type = next(
-                (item for item in schema_type if item != "null"),
+                (
+                    item
+                    for item in schema_type
+                    if item != "null"
+                ),
                 "string",
             )
 
@@ -66,7 +73,10 @@ class MCPToolAdapter:
             "array": list,
         }
 
-        return type_mapping.get(schema_type, Any)
+        return type_mapping.get(
+            schema_type,
+            Any,
+        )
 
     # =====================================================
     # 2. JSON Schema -> Pydantic Model
@@ -78,25 +88,12 @@ class MCPToolAdapter:
         tool_name: str,
         input_schema: Dict[str, Any],
     ) -> Type[BaseModel]:
-        """
-        根据 MCP 工具的 input_schema 动态创建 Pydantic Model。
 
-        例如 paperSearch：
+        properties = input_schema.get(
+            "properties",
+            {},
+        )
 
-        {
-            "type": "object",
-            "required": ["message", "page", "size"],
-            "properties": {
-                "message": {"type": "string"},
-                "page": {"type": "integer"},
-                "size": {"type": "integer"}
-            }
-        }
-
-        将自动生成对应的参数模型。
-        """
-
-        properties = input_schema.get("properties", {})
         required_fields = set(
             input_schema.get("required", [])
         )
@@ -153,13 +150,8 @@ class MCPToolAdapter:
         server_url: str,
         transport: str,
         tool_name: str,
+        authentication_ref: str | None = None,
     ):
-        """
-        创建通用 MCP Handler。
-
-        Handler 不关心具体业务。
-        它只负责将参数转发给对应的 MCP Server。
-        """
 
         async def handler(
             input_data: BaseModel,
@@ -175,26 +167,32 @@ class MCPToolAdapter:
                 tool_name=tool_name,
                 arguments=arguments,
                 transport=transport,
+                authentication_ref=authentication_ref,
             )
-
-            return result
 
         return handler
 
     # =====================================================
-    # 4. 动态加载并注册 MCP 工具
+    # 4. 加载 MCP 工具
     # =====================================================
 
-    async def load_tool(self, tool_id: str) -> ToolDefinition:
+    async def load_tool(
+        self,
+        tool_id: str,
+    ) -> ToolDefinition:
         """
-        根据 Catalog 中的 tool_id 加载 MCP 工具，
-        动态转换成 ToolDefinition 并注册。
+        根据 tool_id 加载 MCP 工具。
 
-        不需要硬编码工具名称。
+        加载前检查：
+        1. Catalog Tool 必须存在。
+        2. Tool 状态必须为 active。
+        3. Provider 类型必须为 MCP。
+        4. 所属 Server 必须存在。
+        5. Server 状态必须为 connected。
         """
 
         # -------------------------------------------------
-        # A. 从 Catalog 加载工具详情
+        # A. 从 Catalog 加载完整工具定义
         # -------------------------------------------------
 
         tool = await self.catalog_service.load_tool(
@@ -208,7 +206,8 @@ class MCPToolAdapter:
 
         if tool.provider_type != "mcp":
             raise ValueError(
-                f"当前适配器只支持 MCP 工具: {tool.provider_type}"
+                f"当前适配器只支持 MCP 工具: "
+                f"{tool.provider_type}"
             )
 
         if not tool.server_id:
@@ -229,13 +228,29 @@ class MCPToolAdapter:
                 f"MCP Server 不存在: {tool.server_id}"
             )
 
+        # -------------------------------------------------
+        # C. 检查 Server 状态
+        # -------------------------------------------------
+
+        server_status = getattr(
+            server.status,
+            "value",
+            server.status,
+        )
+
+        if server_status != "connected":
+            raise RuntimeError(
+                f"MCP Server 当前不可执行工具："
+                f"{server.name}，状态：{server_status}"
+            )
+
         if not server.server_url:
             raise ValueError(
                 f"MCP Server URL 为空: {server.name}"
             )
 
         # -------------------------------------------------
-        # C. 获取传输协议
+        # D. 获取传输协议
         # -------------------------------------------------
 
         connection_config = (
@@ -248,7 +263,7 @@ class MCPToolAdapter:
         )
 
         # -------------------------------------------------
-        # D. 动态构建参数模型
+        # E. 动态构建参数模型
         # -------------------------------------------------
 
         input_model = self._build_input_model(
@@ -257,17 +272,18 @@ class MCPToolAdapter:
         )
 
         # -------------------------------------------------
-        # E. 创建通用 Handler
+        # F. 创建通用 Handler
         # -------------------------------------------------
 
         handler = self._build_handler(
             server_url=str(server.server_url),
             transport=transport,
             tool_name=tool.name,
+            authentication_ref=server.authentication_ref,
         )
 
         # -------------------------------------------------
-        # F. 构建运行时 ToolDefinition
+        # G. 构建运行时 ToolDefinition
         # -------------------------------------------------
 
         registry_name = self._build_registry_name(
@@ -277,7 +293,10 @@ class MCPToolAdapter:
 
         definition = ToolDefinition(
             name=registry_name,
-            description=tool.description or "",
+            description=(
+                tool.description
+                or f"MCP 工具：{tool.name}"
+            ),
             input_model=input_model,
             handler=handler,
             capabilities=tool.capabilities or [],
@@ -296,11 +315,13 @@ class MCPToolAdapter:
                 ),
             },
         )
+
         # -------------------------------------------------
-        # G. 注册到运行时 ToolRegistry
+        # H. 注册到当前请求的 ToolRegistry
         # -------------------------------------------------
 
-        # 重复加载时先注销旧定义，避免重复注册
+        # Runtime Factory 注入的是当前请求的 Registry，
+        # 不使用全局 Registry 保存 MCP 工具定义。
         if self.tool_registry.has(registry_name):
             self.tool_registry.unregister(registry_name)
 
@@ -308,18 +329,19 @@ class MCPToolAdapter:
 
         return definition
 
+    # =====================================================
+    # 5. 构建 Gateway 内部唯一工具名称
+    # =====================================================
+
     @staticmethod
     def _build_registry_name(
         server_id: str,
         tool_name: str,
     ) -> str:
-        """
-        生成 Gateway 内部唯一工具名。
 
-        避免不同 MCP Server 存在同名工具时发生冲突。
-        """
-
-        server_prefix = server_id.replace("-", "")[:8]
+        server_prefix = (
+            server_id.replace("-", "")[:8]
+        )
 
         safe_tool_name = (
             tool_name

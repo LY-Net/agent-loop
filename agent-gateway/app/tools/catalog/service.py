@@ -212,37 +212,79 @@ class ToolCatalogService:
     # =========================================================
 
     async def connect_server(
-        self,
-        server_id: str,
+            self,
+            server_id: str,
     ) -> dict[str, Any]:
+        """
+        连接 MCP Server 并同步工具。
+
+        成功：
+            同步工具后，将 Server 状态更新为 CONNECTED。
+
+        失败：
+            将 Server 状态更新为 ERROR。
+
+        已禁用：
+            不允许通过连接操作绕过管理员禁用状态。
+        """
+
+        # 1. 检查 Server 是否存在
+        server = await self.repository.get_server(server_id)
+
+        if server is None:
+            raise ValueError(
+                f"Tool Server 不存在: {server_id}"
+            )
+
+        # 2. 禁用状态不能通过 connect_server 绕过
+        current_status = getattr(
+            server.status,
+            "value",
+            server.status,
+        )
+
+        if current_status == ToolServerStatus.DISABLED.value:
+            raise PermissionError(
+                f"Tool Server 已被禁用: {server.name}"
+            )
 
         try:
-            sync_result = await self.sync_server_tools(server_id)
+            # 3. 获取 MCP 工具并完成 Catalog + Embedding 同步
+            sync_result = await self.sync_server_tools(
+                server_id
+            )
 
-            server = await self.repository.get_server(server_id)
-
-            if server is None:
+            # 4. 同步成功后，单独开启事务更新连接状态
+            if self.session.in_transaction():
                 await self.session.rollback()
-                raise ValueError(
-                    f"Tool Server 不存在: {server_id}"
+
+            async with self.session.begin():
+                updated = await self.repository.update_server_status(
+                    server_id,
+                    ToolServerStatus.CONNECTED,
                 )
 
-            result = {
+                if not updated:
+                    raise ValueError(
+                        f"更新 MCP Server 状态失败: {server_id}"
+                    )
+
+            # 5. 返回连接结果
+            return {
                 "success": True,
                 "server_id": server_id,
                 "server_name": server.name,
                 "provider_type": server.provider_type,
+                "status": ToolServerStatus.CONNECTED.value,
                 "sync_result": sync_result,
             }
 
-            await self.session.rollback()
-
-            return result
-
         except Exception:
+            # 6. 清理可能尚未结束的事务
             if self.session.in_transaction():
                 await self.session.rollback()
 
+            # 7. 连接或同步失败，更新 Server 状态
             async with self.session.begin():
                 await self.repository.update_server_status(
                     server_id,
@@ -330,9 +372,12 @@ class ToolCatalogService:
             "streamable_http",
         )
 
+        # 将凭证引用传递给 Provider。
+        # Provider 自行解析凭证，Catalog Service 不接触真实 Token。
         discovered_tools = await self.provider.list_tools(
             server_url,
             transport=transport,
+            authentication_ref=server.authentication_ref,
         )
 
         catalog_tools: list[CatalogToolCreate] = []
