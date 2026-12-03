@@ -23,6 +23,15 @@ from app.intent.schemas import IntentStatus
 
 from app.planner.planner import execution_planner
 from app.planner.validation import execution_plan_validator
+from app.planner.schemas import (
+    StepType,
+    StepStatus,
+    PlanStatus,
+)
+
+from app.executor.executor import ExecutionEngine
+from app.executor.registry import ExecutorRegistry
+from app.executor.llm_handler import llm_generation_handler
 
 from app.observability.context import (
     set_execution_context,
@@ -42,19 +51,184 @@ from app.services.clarification_manager import (
     ClarificationManager,
 )
 
+from app.tools.dispatcher import ToolDispatcher
+from app.tools.registry import ToolRegistry, tool_registry
+from app.tools.catalog.runtime import create_tool_runtime
+
+
 def utc_now():
     return datetime.now(timezone.utc)
 
 
 class AgentService:
+
     def __init__(self):
         self.clarification_manager = ClarificationManager()
+
+    # ========================================================
+    # 1. 创建当前请求的执行引擎
+    # ========================================================
+
+    def _create_execution_engine(self) -> ExecutionEngine:
+        """
+        为当前 Agent 请求创建独立的 ExecutionEngine。
+
+        不修改全局 executor_registry。
+
+        原因：
+        如果多个请求共用全局 Registry，并在请求过程中
+        注册不同的 Handler，可能发生并发请求之间的覆盖。
+
+        每个请求独立创建 ExecutorRegistry，
+        但业务工具仍然使用全局 tool_registry。
+        """
+
+        handler_registry = ExecutorRegistry()
+
+        # TOOL_CALL Handler。
+        dispatcher = ToolDispatcher(
+            registry=tool_registry,
+        )
+
+        handler_registry.register(
+            StepType.TOOL_CALL,
+            dispatcher.handle_step,
+        )
+
+        # LLM_GENERATION Handler。
+        handler_registry.register(
+            StepType.LLM_GENERATION,
+            llm_generation_handler.handle,
+        )
+
+        return ExecutionEngine(
+            registry=handler_registry,
+        )
+
+    # ========================================================
+    # 2. 提取执行结果
+    # ========================================================
+
+    @staticmethod
+    def _build_execution_result(
+        execution_plan,
+        intent_data: dict,
+    ) -> dict:
+        """
+        将 ExecutionPlan 转换为 Agent API 返回的数据。
+
+        ExecutionEngine 负责更新 Plan 和 Step 状态。
+        AgentService 负责组织最终响应。
+        """
+
+        plan_status = execution_plan.status
+
+        if isinstance(plan_status, PlanStatus):
+            plan_status_value = plan_status.value
+        else:
+            plan_status_value = str(plan_status)
+
+        plan_data = execution_plan.model_dump(
+            mode="json",
+        )
+
+        # 查找 LLM 最终回答。
+        generation_step = next(
+            (
+                step
+                for step in execution_plan.steps
+                if step.step_type == StepType.LLM_GENERATION
+                and step.status == StepStatus.SUCCESS
+            ),
+            None,
+        )
+
+        answer = None
+
+        if generation_step is not None:
+            answer = (
+                generation_step.output_data.get("answer")
+            )
+
+        # 收集执行失败信息。
+        failed_steps = [
+            step
+            for step in execution_plan.steps
+            if step.status == StepStatus.FAILED
+        ]
+
+        skipped_steps = [
+            step
+            for step in execution_plan.steps
+            if step.status == StepStatus.SKIPPED
+        ]
+
+        errors = []
+
+        for step in failed_steps:
+            errors.append({
+                "step_id": str(step.step_id),
+                "step_name": step.name,
+                "step_type": step.step_type.value,
+                "error": step.output_data.get(
+                    "error",
+                    "执行失败",
+                ),
+            })
+
+        if plan_status_value == PlanStatus.NEED_CLARIFICATION.value:
+
+            execution_status = "need_clarification"
+
+        elif plan_status_value == PlanStatus.FAILED.value:
+
+            execution_status = "failed"
+
+        elif plan_status_value == PlanStatus.COMPLETED.value:
+
+            execution_status = "completed"
+
+        else:
+
+            execution_status = "unknown"
+
+        return {
+            "status": (
+                "success"
+                if execution_status in (
+                    "completed",
+                    "need_clarification",
+                )
+                else "failed"
+            ),
+            "intent": intent_data,
+            "execution_plan": plan_data,
+            "execution_status": execution_status,
+            "answer": answer,
+            "errors": errors,
+            "skipped_steps": [
+                {
+                    "step_id": str(step.step_id),
+                    "step_name": step.name,
+                    "reason": step.output_data.get(
+                        "reason",
+                        "前置依赖未完成",
+                    ),
+                }
+                for step in skipped_steps
+            ],
+        }
+
+    # ========================================================
+    # 3. Agent Chat 主入口
+    # ========================================================
 
     async def chat(
         self,
         request: AgentChatRequest,
         request_id: str,
         trace_id: str,
+        embedding_space_service=None,
     ) -> AgentChatResponse:
 
         session_id = request.session_id or str(uuid.uuid4())
@@ -62,7 +236,7 @@ class AgentService:
 
         start_clock = time.perf_counter()
 
-        # 设置当前请求的 Trace / Run 上下文
+        # 设置当前请求的 Trace / Run 上下文。
         tokens = set_execution_context(
             trace_id,
             run_id,
@@ -73,10 +247,14 @@ class AgentService:
         result = {}
         records_created = False
 
+        response_message = ""
+
         try:
+
             # --------------------------------------------------
             # 1. 创建 Trace 和 Run
             # --------------------------------------------------
+
             async with AsyncSessionLocal() as session:
 
                 trace = AgentTrace(
@@ -101,7 +279,6 @@ class AgentService:
                     },
                 )
 
-                # 先写入 Trace
                 session.add(trace)
                 await session.flush()
 
@@ -111,7 +288,6 @@ class AgentService:
                     flush=True,
                 )
 
-                # 再写入 Run
                 session.add(run)
                 await session.flush()
 
@@ -121,7 +297,6 @@ class AgentService:
                     flush=True,
                 )
 
-                # 最后统一提交
                 await session.commit()
 
                 records_created = True
@@ -134,6 +309,7 @@ class AgentService:
             # --------------------------------------------------
             # 2. 开始 Agent Loop
             # --------------------------------------------------
+
             async with SpanRecorder(
                 "agent_loop",
                 "agent",
@@ -143,10 +319,7 @@ class AgentService:
             ) as root_span:
 
                 # --------------------------------------------------
-                # 3. 调用真实 Intent Engine
-                # --------------------------------------------------
-                # --------------------------------------------------
-                # 3. 恢复会话上下文
+                # 2.1 恢复会话上下文
                 # --------------------------------------------------
 
                 current_input = request.message
@@ -160,15 +333,21 @@ class AgentService:
 
                         repository = AgentSessionRepository(session)
 
-                        agent_session = await repository.get_by_session_id(
-                            session_id=session_id,
-                            user_id=request.user_id,
+                        agent_session = (
+                            await repository.get_by_session_id(
+                                session_id=session_id,
+                                user_id=request.user_id,
+                            )
                         )
 
                         if agent_session is not None:
 
                             if agent_session.status == "waiting_clarification":
-                                session_context = agent_session.context_data
+
+                                session_context = (
+                                    agent_session.context_data
+                                )
+
                                 pending_clarification = (
                                     agent_session.pending_clarification
                                 )
@@ -176,10 +355,11 @@ class AgentService:
                                 is_clarification_reply = True
 
                 # --------------------------------------------------
-                # 4. 合并用户补充信息
+                # 2.2 合并用户补充信息
                 # --------------------------------------------------
 
                 if is_clarification_reply:
+
                     clarification_result = (
                         self.clarification_manager.apply_user_response(
                             context_data=session_context,
@@ -188,80 +368,85 @@ class AgentService:
                         )
                     )
 
-                    session_context = clarification_result["context_data"]
-                    current_input = clarification_result["combined_input"]
+                    session_context = (
+                        clarification_result["context_data"]
+                    )
+
+                    current_input = (
+                        clarification_result["combined_input"]
+                    )
 
                 # --------------------------------------------------
-                # 5. 调用 Intent Engine
+                # 3. 调用 Intent Engine
                 # --------------------------------------------------
 
                 intent_result = await intent_engine.recognize(
                     current_input,
                 )
 
-                # 转成 JSON 兼容的数据，方便存储到 JSON 字段
                 intent_data = intent_result.model_dump(
                     mode="json",
                 )
 
-                # 意图识别失败时，终止本次 Agent 执行
                 if intent_result.status == IntentStatus.FAILED:
+
                     raise RuntimeError(
                         "Intent recognition failed: "
                         f"{intent_data}"
                     )
 
-                # --------------------------------------------------
-                # 保存或更新 AgentSession
-                # --------------------------------------------------
-
                 fine = intent_result.fine
 
-                need_clarification = intent_result.need_clarification
-
-                if need_clarification:
-                    response_message = (
-                            intent_result.clarification_question
-                            or (
-                                fine.clarification_question
-                                if fine is not None else None
-                            )
-                            or "需要进一步确认您的需求。"
+                need_clarification = (
+                    intent_result.need_clarification
+                    or (
+                        fine is not None
+                        and fine.need_clarification
                     )
-                else:
-                    response_message = "Agent 意图识别执行成功"
+                )
+
+                # --------------------------------------------------
+                # 4. 保存或更新 AgentSession
+                # --------------------------------------------------
 
                 if need_clarification:
 
-                    # 第一次请求，构建初始上下文
+                    response_message = (
+                        intent_result.clarification_question
+                        or (
+                            fine.clarification_question
+                            if fine is not None
+                            else None
+                        )
+                        or "需要进一步确认您的需求。"
+                    )
+
                     if session_context is None:
+
                         session_context = (
                             self.clarification_manager.build_initial_context(
                                 original_message=request.message,
                                 intent_name=intent_result.final_intent,
                                 known_parameters=(
-                                    fine.parameters if fine is not None else {}
+                                    fine.parameters
+                                    if fine is not None
+                                    else {}
                                 ),
                                 required_capabilities=(
                                     fine.required_capabilities
-                                    if fine is not None else []
+                                    if fine is not None
+                                    else []
                                 ),
                             )
                         )
 
-                    # 构建待澄清问题
                     pending_data = (
                         self.clarification_manager.build_pending_clarification(
-                            question=(
-                                    intent_result.clarification_question
-                                    or (
-                                        fine.clarification_question
-                                        if fine is not None else None
-                                    )
-                                    or "请补充更多信息，以便我准确理解您的需求。"
-                            ),
+                            question=response_message,
                             known_parameters=(
-                                fine.parameters if fine is not None else {}
+                                fine.parameters
+                                if fine is not None
+                                else {}
                             ),
                         )
                     )
@@ -270,9 +455,11 @@ class AgentService:
 
                         repository = AgentSessionRepository(session)
 
-                        existing = await repository.get_by_session_id(
-                            session_id=session_id,
-                            user_id=request.user_id,
+                        existing = (
+                            await repository.get_by_session_id(
+                                session_id=session_id,
+                                user_id=request.user_id,
+                            )
                         )
 
                         if existing is None:
@@ -283,26 +470,15 @@ class AgentService:
                                 context_data=session_context,
                             )
 
-                            # 创建后再保存澄清状态
-                            await repository.save_clarification(
-                                session_id=session_id,
-                                user_id=request.user_id,
-                                context_data=session_context,
-                                pending_clarification=pending_data,
-                            )
-
-                        else:
-
-                            await repository.save_clarification(
-                                session_id=session_id,
-                                user_id=request.user_id,
-                                context_data=session_context,
-                                pending_clarification=pending_data,
-                            )
+                        await repository.save_clarification(
+                            session_id=session_id,
+                            user_id=request.user_id,
+                            context_data=session_context,
+                            pending_clarification=pending_data,
+                        )
 
                 elif is_clarification_reply:
 
-                    # 用户补充后，意图识别已满足要求
                     async with AsyncSessionLocal() as session:
 
                         repository = AgentSessionRepository(session)
@@ -313,15 +489,9 @@ class AgentService:
                             context_data=session_context,
                         )
 
-
                 # --------------------------------------------------
-                # 4. 根据 Intent Result 生成 Execution Plan
+                # 5. 根据 Intent Result 生成 Execution Plan
                 # --------------------------------------------------
-
-                need_rag = (
-                        intent_result.fine is not None
-                        and intent_result.fine.need_rag
-                )
 
                 execution_plan = execution_planner.build_plan(
                     intent_result,
@@ -329,116 +499,245 @@ class AgentService:
                 )
 
                 # --------------------------------------------------
-                # 5. 校验 Execution Plan
+                # 6. 校验 Execution Plan
                 # --------------------------------------------------
-
-                # ===== Planner / Validator 数据一致性检查 =====
-                fine = intent_result.fine
 
                 print("\n========== PLAN CONTRACT DEBUG ==========")
 
                 print("Intent status:", intent_result.status)
                 print("Intent final:", intent_result.final_intent)
-                print("Intent need_clarification:", intent_result.need_clarification)
+                print(
+                    "Intent need_clarification:",
+                    intent_result.need_clarification,
+                )
 
                 if fine is None:
+
                     print("Intent fine: None")
+
                 else:
-                    print("Fine primary_intent:", fine.primary_intent)
-                    print("Fine need_tool:", fine.need_tool)
-                    print("Fine need_rag:", fine.need_rag)
-                    print("Fine execution_mode:", fine.execution_mode)
+
+                    print(
+                        "Fine primary_intent:",
+                        fine.primary_intent,
+                    )
+
+                    print(
+                        "Fine need_tool:",
+                        fine.need_tool,
+                    )
+
+                    print(
+                        "Fine need_rag:",
+                        fine.need_rag,
+                    )
+
+                    print(
+                        "Fine execution_mode:",
+                        fine.execution_mode,
+                    )
 
                 print("\nExecution Plan:")
                 print("Plan intent:", execution_plan.intent_name)
                 print("Plan mode:", execution_plan.execution_mode)
 
                 for index, step in enumerate(execution_plan.steps):
+
                     print(
                         f"Step {index + 1}:",
                         "type =", step.step_type,
-                        "| type_value =", getattr(step.step_type, "value", step.step_type),
                         "| name =", step.name,
+                        "| depends_on =", step.depends_on,
                     )
 
                 print("========================================\n")
+
                 execution_plan_validator.validate(
                     intent_result,
                     execution_plan,
                 )
 
-                # 转换为 JSON 兼容的数据
-                plan_data = execution_plan.model_dump(
-                    mode="json",
-                )
-                # 从执行计划中判断是否包含 RAG 步骤
-                need_rag = any(
-                    getattr(step.step_type, "value", step.step_type)
-                    == "rag_retrieval"
-                    for step in execution_plan.steps
-                )
                 # --------------------------------------------------
-                # 6. 记录计划生成事件
+                # 7. 记录计划生成事件
                 # --------------------------------------------------
+
                 await record_event(
                     "agent.plan.created",
                     {
                         "plan_id": str(execution_plan.plan_id),
                         "intent": intent_result.final_intent,
-                        "execution_mode": str(
-                            getattr(
-                                execution_plan.execution_mode,
-                                "value",
-                                execution_plan.execution_mode,
-                            )
-                        ),
+                        "execution_mode": execution_plan.execution_mode,
                         "step_count": len(execution_plan.steps),
-                        "status": str(
-                            getattr(
-                                execution_plan.status,
-                                "value",
-                                execution_plan.status,
-                            )
-                        ),
+                        "status": execution_plan.status.value,
                     },
                 )
 
                 # --------------------------------------------------
-                # 7. 汇总 Agent 当前执行结果
+                # 8. 创建当前请求独立的执行引擎
                 # --------------------------------------------------
-                result = {
-                    "status": "success",
-                    "intent": intent_data,
-                    "execution_plan": plan_data,
-                    "execution_status": "planned_not_executed",
-                }
 
-                # 注意：set_output 是同步方法，不能 await
+                engine = self._create_execution_engine()
+
+                # 判断计划中是否包含 TOOL_CALL。
+                has_tool_call = any(
+                    step.step_type == StepType.TOOL_CALL
+                    for step in execution_plan.steps
+                )
+
+                # 判断计划中是否包含暂未接入 Handler 的步骤。
+                unsupported_steps = [
+                    step
+                    for step in execution_plan.steps
+                    if step.step_type not in (
+                        StepType.TOOL_CALL,
+                        StepType.LLM_GENERATION,
+                        StepType.CLARIFY,
+                    )
+                ]
+
+                if unsupported_steps and not need_clarification:
+
+                    unsupported_types = [
+                        step.step_type.value
+                        for step in unsupported_steps
+                    ]
+
+                    raise NotImplementedError(
+                        "当前 Agent 执行引擎尚未注册以下 Step Handler："
+                        f"{unsupported_types}"
+                    )
+
+                # --------------------------------------------------
+                # 9. 真正执行 ExecutionPlan
+                # --------------------------------------------------
+
+                if need_clarification:
+
+                    # 需要澄清的计划不进入普通执行阶段。
+                    execution_plan.status = (
+                        PlanStatus.NEED_CLARIFICATION
+                    )
+
+                elif has_tool_call:
+
+                    if embedding_space_service is None:
+
+                        raise RuntimeError(
+                            "当前请求没有注入 EmbeddingSpaceService，"
+                            "无法创建 Tool Runtime"
+                        )
+
+                    # 每个请求使用独立 Tool Registry。
+                    runtime_registry = ToolRegistry()
+
+                    # 数据库 Session 与 Runtime 生命周期一致。
+                    async with AsyncSessionLocal() as execution_session:
+
+                        runtime = create_tool_runtime(
+                            session=execution_session,
+                            embedding_space_service=embedding_space_service,
+                            tool_registry=runtime_registry,
+                        )
+
+                        execution_plan = await engine.execute(
+                            plan=execution_plan,
+                            user_input=current_input,
+                            run_id=run_id,
+                            trace_id=trace_id,
+                            shared_data={
+                                ToolDispatcher.RUNTIME_CONTEXT_KEY: runtime,
+                                "user_id": request.user_id,
+                                "session_id": session_id,
+                            },
+                        )
+
+                else:
+
+                    # DIRECT 模式不需要创建 MCP Runtime。
+                    execution_plan = await engine.execute(
+                        plan=execution_plan,
+                        user_input=current_input,
+                        run_id=run_id,
+                        trace_id=trace_id,
+                        shared_data={
+                            "user_id": request.user_id,
+                            "session_id": session_id,
+                        },
+                    )
+
+                # --------------------------------------------------
+                # 10. 汇总执行结果
+                # --------------------------------------------------
+
+                result = self._build_execution_result(
+                    execution_plan=execution_plan,
+                    intent_data=intent_data,
+                )
+
+                execution_status = result["execution_status"]
+
+                # --------------------------------------------------
+                # 11. 组织 API 返回消息
+                # --------------------------------------------------
+
+                if execution_status == "completed":
+
+                    response_message = (
+                        result.get("answer")
+                        or "Agent 任务执行完成。"
+                    )
+
+                elif execution_status == "need_clarification":
+
+                    response_message = (
+                        execution_plan.clarification_question
+                        or response_message
+                        or "需要进一步确认您的需求。"
+                    )
+
+                elif execution_status == "failed":
+
+                    response_message = (
+                        "Agent 执行失败，请检查执行结果和日志。"
+                    )
+
+                else:
+
+                    response_message = (
+                        "Agent 执行状态异常，请检查执行日志。"
+                    )
+
+                # 注意：set_output 是同步方法。
                 root_span.set_output(result)
 
+            # --------------------------------------------------
+            # 12. 记录 Agent 执行完成事件
+            # --------------------------------------------------
 
-            # --------------------------------------------------
-            # 6. 记录 Agent 执行完成事件
-            # --------------------------------------------------
+            need_rag = any(
+                step.step_type == StepType.RAG_RETRIEVAL
+                for step in execution_plan.steps
+            )
+
             await record_event(
                 "agent.run.completed",
                 {
-                    "status": "success",
+                    "status": result["execution_status"],
                     "intent": intent_result.final_intent,
                     "need_rag": need_rag,
+                    "plan_id": str(execution_plan.plan_id),
                 },
             )
 
-            # --------------------------------------------------
-            # 7. 组织 API 返回信息
-            # --------------------------------------------------
-            if intent_result.need_clarification:
-                response_message = (
-                    intent_result.clarification_question
-                    or "需要进一步确认您的需求。"
+            if result["execution_status"] == "failed":
+
+                # ExecutionEngine 会把 Step 异常记录在 Plan 中。
+                # 这里将失败状态同步到 AgentRun / AgentTrace。
+                trace_status = "error"
+
+                error_message = str(
+                    result.get("errors") or "ExecutionPlan failed"
                 )
-            else:
-                response_message = "Agent 意图识别执行成功"
 
         except Exception as exc:
 
@@ -450,13 +749,13 @@ class AgentService:
             print(
                 "\n========== ORIGINAL AGENT ERROR =========="
             )
+
             traceback.print_exc()
+
             print(
                 "==========================================\n"
             )
 
-            # 暂时不在这里再次调用 record_event，
-            # 避免记录失败时产生二次异常，覆盖原始错误。
             raise
 
         finally:
@@ -466,8 +765,7 @@ class AgentService:
             )
 
             try:
-                # 只有 Trace / Run 成功创建并提交后，
-                # 才更新它们的最终状态。
+
                 if records_created:
 
                     async with AsyncSessionLocal() as session:
@@ -481,7 +779,7 @@ class AgentService:
                                 status=trace_status,
                                 output_data=(
                                     result
-                                    if trace_status == "success"
+                                    if result
                                     else None
                                 ),
                                 error_message=error_message,
@@ -499,7 +797,7 @@ class AgentService:
                                 status=trace_status,
                                 output_data=(
                                     result
-                                    if trace_status == "success"
+                                    if result
                                     else None
                                 ),
                                 error_message=error_message,
@@ -511,17 +809,17 @@ class AgentService:
                         await session.commit()
 
             finally:
-                # 无论数据库状态更新是否成功，
-                # 都恢复当前请求的 ContextVar。
+
                 reset_execution_context(tokens)
 
         return AgentChatResponse(
-            success=True,
+            success=(trace_status == "success"),
             request_id=request_id,
             trace_id=trace_id,
             session_id=session_id,
             message=response_message,
             data=result,
+            error=error_message,
         )
 
 

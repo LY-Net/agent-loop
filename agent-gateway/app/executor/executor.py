@@ -39,8 +39,24 @@ class ExecutionEngine:
         - 中断恢复
     """
 
-    def __init__(self):
-        self.registry = executor_registry
+    def __init__(
+            self,
+            registry: Optional[Any] = None,
+    ):
+        """
+        初始化执行引擎。
+
+        registry:
+            可选的执行器注册中心。
+
+            如果外部传入，则使用独立 Registry。
+            如果没有传入，则继续使用全局 Registry。
+
+        这样既兼容已有测试和调用代码，
+        又允许 Agent 请求创建独立执行环境。
+        """
+
+        self.registry = registry or executor_registry
 
     # --------------------------------------------------
     # 1. 初始化执行上下文

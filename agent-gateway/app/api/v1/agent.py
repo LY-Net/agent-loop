@@ -30,5 +30,8 @@ async def chat(
     return await agent_service.chat(
         request=body,
         request_id=request_id,
-        trace_id=trace_id
+        trace_id=trace_id,
+        embedding_space_service=(
+            request.app.state.embedding_space_service
+        ),
     )
