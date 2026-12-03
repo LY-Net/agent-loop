@@ -30,6 +30,7 @@ from app.tools.catalog.schemas import (
 )
 from pydantic import ValidationError
 from app.tools.argument_resolver import tool_argument_resolver
+from app.tools.result_normalizer import tool_result_normalizer
 
 class ToolDispatcher:
 
@@ -606,16 +607,6 @@ class ToolDispatcher:
                 context,
             )
 
-            # 根据用户原始请求、通用参数和工具 Schema
-            # 生成符合目标工具要求的参数。
-            resolved_arguments = (
-                await self.argument_resolver.resolve(
-                    user_request=user_request,
-                    raw_arguments=raw_arguments,
-                    tool=tool,
-                )
-            )
-
             # 模型可能仍然返回可选字段的 null。
             # 在最终校验前再次清理，保证参数符合工具 Schema。
             resolved_arguments = (
@@ -680,6 +671,12 @@ class ToolDispatcher:
             "remote_tool_name"
         )
 
+        # 保留原始结果，方便日志追踪和排查问题。
+        # normalized_result 是 Agent Loop 使用的统一结果。
+        normalized_result = tool_result_normalizer.normalize(
+            result
+        )
+
         return {
             "tool_name": remote_tool_name or tool.name,
             "tool_id": (
@@ -688,8 +685,9 @@ class ToolDispatcher:
                 else None
             ),
             "provider_type": provider_type,
-            "success": True,
+            "success": normalized_result["success"],
             "result": result,
+            "normalized_result": normalized_result,
         }
 
     # ========================================================
