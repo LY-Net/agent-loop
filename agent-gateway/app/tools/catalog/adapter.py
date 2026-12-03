@@ -296,18 +296,13 @@ class MCPToolAdapter:
                 ),
             },
         )
+        # -------------------------------------------------
+        # G. 注册到运行时 ToolRegistry
+        # -------------------------------------------------
 
         # 重复加载时先注销旧定义，避免重复注册
         if self.tool_registry.has(registry_name):
             self.tool_registry.unregister(registry_name)
-
-        self.tool_registry.register(definition)
-
-        return definition
-
-        # -------------------------------------------------
-        # G. 注册到运行时 ToolRegistry
-        # -------------------------------------------------
 
         self.tool_registry.register(definition)
 
