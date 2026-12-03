@@ -28,7 +28,8 @@ from app.tools.catalog.schemas import (
     ToolDiscoveryQuery,
     ToolProviderType,
 )
-
+from pydantic import ValidationError
+from app.tools.argument_resolver import tool_argument_resolver
 
 class ToolDispatcher:
 
@@ -39,7 +40,7 @@ class ToolDispatcher:
         registry: ToolRegistry,
     ):
         self.registry = registry
-
+        self.argument_resolver = tool_argument_resolver
     # ========================================================
     # 1. 获取当前请求的 Tool Runtime
     # ========================================================
@@ -541,21 +542,41 @@ class ToolDispatcher:
             context,
         )
 
-        # ----------------------------------------------------
         # C. 提取原始参数
-        # ----------------------------------------------------
+        raw_arguments = self._resolve_arguments(step)
 
-        raw_arguments = self._resolve_arguments(
-            step
-        )
+        # D. 先尝试直接校验
+        try:
+            validated_arguments = tool.validate_input(
+                raw_arguments
+            )
 
-        # ----------------------------------------------------
-        # D. Pydantic 参数校验
-        # ----------------------------------------------------
+        except ValidationError:
+            metadata = tool.metadata or {}
 
-        validated_arguments = tool.validate_input(
-            raw_arguments
-        )
+            # 只对 MCP 工具进行动态参数适配。
+            if metadata.get("provider_type") != "mcp":
+                raise
+
+            user_request = self._get_tool_query(
+                step,
+                context,
+            )
+
+            # 根据用户原始请求、通用参数和工具 Schema
+            # 生成符合目标工具要求的参数。
+            resolved_arguments = (
+                await self.argument_resolver.resolve(
+                    user_request=user_request,
+                    raw_arguments=raw_arguments,
+                    tool=tool,
+                )
+            )
+
+            # 再次进行最终参数校验。
+            validated_arguments = tool.validate_input(
+                resolved_arguments
+            )
 
         # ----------------------------------------------------
         # E. 执行 Handler
