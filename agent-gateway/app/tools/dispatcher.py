@@ -650,14 +650,8 @@ class ToolDispatcher:
                 f"当前类型：{type(result).__name__}"
             )
 
-        if result.get("success") is False:
-            raise RuntimeError(
-                f"工具 {tool.name} 执行失败："
-                f"{result.get('content') or result}"
-            )
-
         # ----------------------------------------------------
-        # G. 统一执行结果
+        # G. 获取工具元数据
         # ----------------------------------------------------
 
         metadata = tool.metadata or {}
@@ -671,11 +665,25 @@ class ToolDispatcher:
             "remote_tool_name"
         )
 
-        # 保留原始结果，方便日志追踪和排查问题。
-        # normalized_result 是 Agent Loop 使用的统一结果。
+        # ----------------------------------------------------
+        # H. 统一标准化工具结果
+        # ----------------------------------------------------
+
+        # 注意：
+        # 1. 必须将 provider_type 传给 Normalizer。
+        # 2. MCP 协议错误也属于有效的工具执行结果，
+        #    不应该在标准化之前抛弃。
+        # 3. 原始结果 result 始终保留，方便日志追踪。
+        # 4. 是否重试、澄清或终止，由上层 Agent Loop 决定。
+
         normalized_result = tool_result_normalizer.normalize(
-            result
+            result,
+            provider_type=provider_type,
         )
+
+        # ----------------------------------------------------
+        # I. 返回统一执行结果
+        # ----------------------------------------------------
 
         return {
             "tool_name": remote_tool_name or tool.name,
@@ -685,8 +693,14 @@ class ToolDispatcher:
                 else None
             ),
             "provider_type": provider_type,
+
+            # 执行成功与否以标准化结果为准。
             "success": normalized_result["success"],
+
+            # 原始结果完整保留。
             "result": result,
+
+            # 统一结果供 Agent Loop 使用。
             "normalized_result": normalized_result,
         }
 

@@ -328,3 +328,40 @@ class ToolLoopHandler:
             "tool_call_count": len(tool_history),
             "tool_calls": tool_history,
         }
+
+    @staticmethod
+    def _build_tool_record(
+        index: int,
+        result: dict,
+    ) -> dict:
+        """
+        构建统一的工具调用历史。
+
+        success 表示本次工具调用是否成功，
+        output 保留 Normalizer 处理后的结果。
+        """
+        normalized = result.get(
+            "normalized_result",
+            {},
+        )
+
+        success = result.get("success", False)
+
+        record = {
+            "index": index,
+            "tool_name": result.get("tool_name"),
+            "tool_id": result.get("tool_id"),
+            "provider_type": result.get("provider_type"),
+            "success": success,
+            "output": normalized,
+        }
+
+        if not success:
+            record["error"] = (
+                normalized.get("text")
+                or normalized.get("data")
+                or result.get("result")
+                or "工具执行失败"
+            )
+
+        return record
