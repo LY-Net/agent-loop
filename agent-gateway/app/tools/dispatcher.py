@@ -23,14 +23,16 @@ Tool Dispatcher
 
 from typing import Any
 
+from pydantic import ValidationError
+
 from app.tools.registry import ToolRegistry, tool_registry
 from app.tools.catalog.schemas import (
     ToolDiscoveryQuery,
     ToolProviderType,
 )
-from pydantic import ValidationError
 from app.tools.argument_resolver import tool_argument_resolver
 from app.tools.result_normalizer import tool_result_normalizer
+
 
 class ToolDispatcher:
 
@@ -42,6 +44,7 @@ class ToolDispatcher:
     ):
         self.registry = registry
         self.argument_resolver = tool_argument_resolver
+
     # ========================================================
     # 1. 获取当前请求的 Tool Runtime
     # ========================================================
@@ -358,24 +361,50 @@ class ToolDispatcher:
             )
 
         # ----------------------------------------------------
-        # H. 处理候选歧义
-        # ----------------------------------------------------
-
-        # ----------------------------------------------------
-        # H. 候选排序与选择
+        # H. 候选来源检查与选择
         # ----------------------------------------------------
 
         # 内置工具与 MCP 工具来自不同的匹配体系，
-        # 暂时不将两类候选的分数直接混合比较。
-        if len(builtin_candidates) > 0 and len(mcp_candidates) > 0:
+        # 不直接比较两类候选的分数。
+        if builtin_candidates and mcp_candidates:
             raise ValueError(
                 "同时发现内置工具和 MCP 工具候选，"
                 "需要进一步判断工具来源"
             )
 
-        if len(candidates) > 1:
+        # ----------------------------------------------------
+        # H1. 内置工具候选
+        # ----------------------------------------------------
 
-            # MCP Discovery 已经通过 RRF 完成融合排序。
+        if builtin_candidates:
+
+            # 内置工具目前没有独立的语义排序分数。
+            # 多个候选时必须明确报告歧义，不能任意选择。
+            if len(builtin_candidates) > 1:
+
+                descriptions = [
+                    {
+                        "name": tool.name,
+                        "capabilities": tool.capabilities,
+                    }
+                    for tool in builtin_candidates
+                ]
+
+                raise ValueError(
+                    "发现多个内置工具候选，"
+                    "无法可靠确定目标工具。"
+                    f" 候选工具：{descriptions}"
+                )
+
+            selected = candidates[0]
+
+        # ----------------------------------------------------
+        # H2. MCP 工具候选
+        # ----------------------------------------------------
+
+        else:
+
+            # Discovery 已经通过 RRF 完成融合排序。
             # 这里按 RRF 得分降序排列。
             candidates.sort(
                 key=lambda item: (
@@ -386,33 +415,44 @@ class ToolDispatcher:
                 reverse=True,
             )
 
-            first = candidates[0]
-            second = candidates[1]
+            if len(candidates) > 1:
 
-            first_score = first["rrf_score"]
-            second_score = second["rrf_score"]
+                first = candidates[0]
+                second = candidates[1]
 
-            # RRF 分数相同或极其接近时，不盲目选择。
-            score_gap = first_score - second_score
+                first_score = first["rrf_score"]
+                second_score = second["rrf_score"]
 
-            if score_gap <= 0.0001:
-                descriptions = [
-                    {
-                        "name": item["name"],
-                        "tool_id": item["tool_id"],
-                        "rrf_score": item["rrf_score"],
-                    }
-                    for item in candidates[:5]
-                ]
+                # 缺少有效分数时，不进行不可靠的排序选择。
+                if (
+                    first_score is None
+                    or second_score is None
+                ):
+                    raise ValueError(
+                        "多个 MCP 工具候选缺少有效 RRF 分数，"
+                        "无法可靠确定目标工具"
+                    )
 
-                raise ValueError(
-                    "工具发现结果过于接近，无法可靠确定目标工具。"
-                    f" 候选工具：{descriptions}"
-                )
+                # RRF 分数相同或极其接近时，不盲目选择。
+                score_gap = first_score - second_score
 
-            selected = first
+                if score_gap <= 0.0001:
 
-        else:
+                    descriptions = [
+                        {
+                            "name": item["name"],
+                            "tool_id": item["tool_id"],
+                            "rrf_score": item["rrf_score"],
+                        }
+                        for item in candidates[:5]
+                    ]
+
+                    raise ValueError(
+                        "工具发现结果过于接近，"
+                        "无法可靠确定目标工具。"
+                        f" 候选工具：{descriptions}"
+                    )
+
             selected = candidates[0]
 
         # ----------------------------------------------------
@@ -617,8 +657,7 @@ class ToolDispatcher:
                 )
             )
 
-            # 模型可能仍然返回可选字段的 null。
-            # 在最终校验前再次清理，保证参数符合工具 Schema。
+            # 最终校验前再次清理非必填字段中的 None。
             resolved_arguments = (
                 self._remove_null_optional_arguments(
                     resolved_arguments,
