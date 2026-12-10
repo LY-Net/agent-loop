@@ -21,10 +21,15 @@ Tool Dispatcher
 - MCPToolAdapter：负责将 Catalog 工具转换为运行时 ToolDefinition。
 """
 
+import asyncio
+import json
+import logging
 from typing import Any
 
 from pydantic import ValidationError
 
+from app.core.config import settings
+from app.observability.recorder import observe_span
 from app.tools.registry import ToolRegistry, tool_registry
 from app.tools.catalog.schemas import (
     ToolDiscoveryQuery,
@@ -32,6 +37,21 @@ from app.tools.catalog.schemas import (
 )
 from app.tools.argument_resolver import tool_argument_resolver
 from app.tools.result_normalizer import tool_result_normalizer
+
+
+logger = logging.getLogger(__name__)
+
+
+class ToolDiscoveryTimeoutError(TimeoutError):
+    """工具发现超过允许时限。"""
+
+
+class ToolExecutionTimeoutError(TimeoutError):
+    """单次工具执行超过允许时限。"""
+
+
+class ToolResultTooLargeError(ValueError):
+    """工具返回结果超过 Gateway 可接受大小。"""
 
 
 class ToolDispatcher:
@@ -46,7 +66,301 @@ class ToolDispatcher:
         self.argument_resolver = tool_argument_resolver
 
     # ========================================================
-    # 1. 获取当前请求的 Tool Runtime
+    # 1. 工具执行可靠性策略
+    # ========================================================
+
+    @staticmethod
+    def _get_execution_policy(tool: Any) -> dict[str, Any]:
+        metadata = tool.metadata or {}
+        policy = metadata.get("execution_policy") or {}
+
+        if not isinstance(policy, dict):
+            policy = {}
+
+        def bounded_float(
+            key: str,
+            default: float,
+            allow_zero: bool = False,
+        ) -> float:
+            value = policy.get(key, default)
+
+            if isinstance(value, bool):
+                return default
+
+            try:
+                normalized = float(value)
+            except (TypeError, ValueError):
+                return default
+
+            if normalized < 0 or (
+                normalized == 0
+                and not allow_zero
+            ):
+                return default
+
+            # 工具或 Server 只能缩短全局安全上限，不能放大。
+            return min(normalized, default)
+
+        def bounded_int(
+            key: str,
+            default: int,
+            minimum: int = 0,
+        ) -> int:
+            value = policy.get(key, default)
+
+            if isinstance(value, bool):
+                return default
+
+            try:
+                normalized = int(value)
+            except (TypeError, ValueError):
+                return default
+
+            if normalized < minimum:
+                return default
+
+            return min(normalized, default)
+
+        return {
+            "timeout_seconds": bounded_float(
+                "timeout_seconds",
+                settings.TOOL_EXECUTION_TIMEOUT,
+            ),
+            "max_retries": bounded_int(
+                "max_retries",
+                settings.TOOL_MAX_RETRIES,
+            ),
+            "retry_backoff_seconds": bounded_float(
+                "retry_backoff_seconds",
+                settings.TOOL_RETRY_BACKOFF,
+                allow_zero=True,
+            ),
+            "max_result_bytes": bounded_int(
+                "max_result_bytes",
+                settings.TOOL_RESULT_MAX_BYTES,
+                minimum=1,
+            ),
+        }
+
+    @staticmethod
+    def _is_retry_safe(tool: Any) -> bool:
+        """只允许明确只读或幂等且非破坏的工具自动重试。"""
+
+        metadata = tool.metadata or {}
+        annotations = metadata.get("annotations") or {}
+
+        if not isinstance(annotations, dict):
+            annotations = {}
+
+        destructive = annotations.get(
+            "destructiveHint",
+            annotations.get("destructive_hint"),
+        )
+
+        if destructive is True:
+            return False
+
+        read_only = annotations.get(
+            "readOnlyHint",
+            annotations.get("read_only_hint"),
+        )
+        idempotent = annotations.get(
+            "idempotentHint",
+            annotations.get("idempotent_hint"),
+        )
+
+        return (
+            metadata.get("retry_safe") is True
+            or read_only is True
+            or idempotent is True
+        )
+
+    @staticmethod
+    def _is_retryable_error(error: Exception) -> bool:
+        """识别超时和传输层瞬时异常，不重试业务/参数错误。"""
+
+        retryable_names = {
+            "BrokenResourceError",
+            "ConnectError",
+            "ConnectTimeout",
+            "ConnectionClosed",
+            "EndOfStream",
+            "PoolTimeout",
+            "ReadError",
+            "ReadTimeout",
+            "RemoteProtocolError",
+            "WriteError",
+            "WriteTimeout",
+        }
+        pending: list[BaseException] = [error]
+        visited: set[int] = set()
+
+        while pending:
+            current = pending.pop()
+
+            if id(current) in visited:
+                continue
+
+            visited.add(id(current))
+
+            if isinstance(
+                current,
+                (ToolExecutionTimeoutError, TimeoutError, ConnectionError),
+            ):
+                return True
+
+            if getattr(current, "retryable", False) is True:
+                return True
+
+            if type(current).__name__ in retryable_names:
+                return True
+
+            nested_errors = getattr(current, "exceptions", None)
+
+            if isinstance(nested_errors, (list, tuple)):
+                pending.extend(
+                    item
+                    for item in nested_errors
+                    if isinstance(item, BaseException)
+                )
+
+            if current.__cause__ is not None:
+                pending.append(current.__cause__)
+            elif current.__context__ is not None:
+                pending.append(current.__context__)
+
+        return False
+
+    @staticmethod
+    def _validate_result_size(
+        result: dict[str, Any],
+        max_result_bytes: int,
+        tool_name: str,
+    ) -> None:
+        try:
+            serialized = json.dumps(
+                result,
+                ensure_ascii=False,
+                default=str,
+            ).encode("utf-8")
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise TypeError(
+                f"工具 {tool_name} 返回结果无法安全序列化"
+            ) from exc
+
+        result_bytes = len(serialized)
+
+        if result_bytes > max_result_bytes:
+            raise ToolResultTooLargeError(
+                f"工具 {tool_name} 返回结果过大："
+                f"{result_bytes} bytes，"
+                f"上限 {max_result_bytes} bytes"
+            )
+
+    async def _call_handler_with_policy(
+        self,
+        tool: Any,
+        validated_arguments: Any,
+        context: Any,
+    ) -> tuple[dict[str, Any], int]:
+        policy = self._get_execution_policy(tool)
+        retry_safe = self._is_retry_safe(tool)
+        max_retries = (
+            policy["max_retries"]
+            if retry_safe
+            else 0
+        )
+        timeout_seconds = policy["timeout_seconds"]
+        backoff_seconds = policy["retry_backoff_seconds"]
+        last_error: Exception | None = None
+
+        for attempt_index in range(max_retries + 1):
+            try:
+                async with asyncio.timeout(timeout_seconds):
+                    result = await tool.handler(
+                        validated_arguments,
+                        context,
+                    )
+
+                return result, attempt_index + 1
+
+            except asyncio.CancelledError:
+                # 调用方取消必须立即向上传播，不能转换成普通失败或重试。
+                raise
+
+            except TimeoutError as exc:
+                last_error = ToolExecutionTimeoutError(
+                    f"工具 {tool.name} 执行超时："
+                    f"{timeout_seconds:g} 秒"
+                )
+                last_error.__cause__ = exc
+
+            except Exception as exc:
+                last_error = exc
+
+            try:
+                setattr(last_error, "attempt_count", attempt_index + 1)
+            except (AttributeError, TypeError):
+                pass
+
+            can_retry = (
+                attempt_index < max_retries
+                and self._is_retryable_error(last_error)
+            )
+
+            if not can_retry:
+                raise last_error
+
+            if backoff_seconds > 0:
+                await asyncio.sleep(
+                    backoff_seconds * (2 ** attempt_index)
+                )
+
+        raise RuntimeError("工具执行可靠性策略进入不可达状态")
+
+    async def _mark_mcp_server_execution_error(
+        self,
+        tool: Any,
+        context: Any,
+    ) -> None:
+        metadata = tool.metadata or {}
+
+        if metadata.get("provider_type") != "mcp":
+            return
+
+        server_id = metadata.get("server_id")
+        runtime = self._get_runtime(context)
+        catalog_service = getattr(
+            runtime,
+            "catalog_service",
+            None,
+        )
+
+        if not server_id or catalog_service is None:
+            return
+
+        marker = getattr(
+            catalog_service,
+            "mark_server_execution_error",
+            None,
+        )
+
+        if not callable(marker):
+            return
+
+        try:
+            await marker(str(server_id))
+        except Exception as exc:
+            # 状态回写失败不能覆盖原始工具异常。
+            logger.warning(
+                "MCP Server 运行错误状态回写失败："
+                "server_id=%s, error_type=%s",
+                server_id,
+                type(exc).__name__,
+            )
+
+    # ========================================================
+    # 2. 获取当前请求的 Tool Runtime
     # ========================================================
 
     @staticmethod
@@ -601,14 +915,116 @@ class ToolDispatcher:
         context: Any,
     ) -> dict[str, Any]:
 
-        # ----------------------------------------------------
-        # A. 动态解析工具
-        # ----------------------------------------------------
+        input_data = step.input_data or {}
+        query = self._get_tool_query(step, context)
+        capabilities = self._get_required_capabilities(step)
 
-        tool = await self._resolve_tool(
-            step,
-            context,
-        )
+        async with observe_span(
+            "tool_discovery",
+            "tool_discovery",
+            {
+                "step_id": (
+                    str(step.step_id)
+                    if getattr(step, "step_id", None) is not None
+                    else None
+                ),
+                "query": query,
+                "required_capabilities": capabilities,
+                "requested_tool_id": input_data.get("tool_id"),
+                "requested_tool_name": input_data.get("tool_name"),
+            },
+        ) as discovery_span:
+            try:
+                async with asyncio.timeout(
+                    settings.TOOL_DISCOVERY_TIMEOUT
+                ):
+                    tool = await self._resolve_tool(
+                        step,
+                        context,
+                    )
+            except TimeoutError as exc:
+                raise ToolDiscoveryTimeoutError(
+                    "工具发现超时："
+                    f"{settings.TOOL_DISCOVERY_TIMEOUT:g} 秒"
+                ) from exc
+
+            metadata = tool.metadata or {}
+            discovery_span.set_output({
+                "tool_name": (
+                    metadata.get("remote_tool_name")
+                    or tool.name
+                ),
+                "tool_id": metadata.get("tool_id"),
+                "provider_type": metadata.get(
+                    "provider_type",
+                    "builtin",
+                ),
+            })
+
+        async with observe_span(
+            "tool_execution",
+            "tool_execution",
+            {
+                "step_id": (
+                    str(step.step_id)
+                    if getattr(step, "step_id", None) is not None
+                    else None
+                ),
+                "tool_name": (
+                    metadata.get("remote_tool_name")
+                    or tool.name
+                ),
+                "tool_id": metadata.get("tool_id"),
+                "provider_type": metadata.get(
+                    "provider_type",
+                    "builtin",
+                ),
+                "arguments": input_data.get("arguments", {}),
+            },
+        ) as execution_span:
+            result = await self._execute_tool(
+                tool,
+                step,
+                context,
+            )
+            normalized_result = result.get("normalized_result", {})
+            normalized_data = (
+                normalized_result.get("data")
+                if isinstance(normalized_result, dict)
+                else None
+            )
+            result_summary = (
+                {
+                    "is_error": normalized_result.get("is_error"),
+                    "data_type": type(normalized_data).__name__,
+                    "content_items": len(
+                        normalized_result.get("content") or []
+                    ),
+                    "text_items": len(
+                        normalized_result.get("text") or []
+                    ),
+                }
+                if isinstance(normalized_result, dict)
+                else {}
+            )
+            execution_span.set_output({
+                "tool_name": result.get("tool_name"),
+                "tool_id": result.get("tool_id"),
+                "provider_type": result.get("provider_type"),
+                "success": result.get("success"),
+                "attempt_count": result.get("attempt_count"),
+                "retried": result.get("retried"),
+                "result_summary": result_summary,
+            })
+
+            return result
+
+    async def _execute_tool(
+        self,
+        tool: Any,
+        step: Any,
+        context: Any,
+    ) -> dict[str, Any]:
 
         # ----------------------------------------------------
         # B. 检查执行确认
@@ -617,6 +1033,12 @@ class ToolDispatcher:
         self._check_confirmation(
             tool,
             context,
+        )
+
+        metadata = tool.metadata or {}
+        provider_type = metadata.get(
+            "provider_type",
+            "builtin",
         )
 
         # C. 提取原始参数
@@ -674,10 +1096,21 @@ class ToolDispatcher:
         # E. 执行 Handler
         # ----------------------------------------------------
 
-        result = await tool.handler(
-            validated_arguments,
-            context,
-        )
+        try:
+            result, attempt_count = (
+                await self._call_handler_with_policy(
+                    tool,
+                    validated_arguments,
+                    context,
+                )
+            )
+        except Exception as exc:
+            if self._is_retryable_error(exc):
+                await self._mark_mcp_server_execution_error(
+                    tool,
+                    context,
+                )
+            raise
 
         # ----------------------------------------------------
         # F. 检查返回值
@@ -689,16 +1122,16 @@ class ToolDispatcher:
                 f"当前类型：{type(result).__name__}"
             )
 
+        execution_policy = self._get_execution_policy(tool)
+        self._validate_result_size(
+            result=result,
+            max_result_bytes=execution_policy["max_result_bytes"],
+            tool_name=tool.name,
+        )
+
         # ----------------------------------------------------
         # G. 获取工具元数据
         # ----------------------------------------------------
-
-        metadata = tool.metadata or {}
-
-        provider_type = metadata.get(
-            "provider_type",
-            "builtin",
-        )
 
         remote_tool_name = metadata.get(
             "remote_tool_name"
@@ -719,6 +1152,11 @@ class ToolDispatcher:
             result,
             provider_type=provider_type,
         )
+        self._validate_result_size(
+            result=normalized_result,
+            max_result_bytes=execution_policy["max_result_bytes"],
+            tool_name=tool.name,
+        )
 
         # ----------------------------------------------------
         # I. 返回统一执行结果
@@ -732,6 +1170,8 @@ class ToolDispatcher:
                 else None
             ),
             "provider_type": provider_type,
+            "attempt_count": attempt_count,
+            "retried": attempt_count > 1,
 
             # 执行成功与否以标准化结果为准。
             "success": normalized_result["success"],

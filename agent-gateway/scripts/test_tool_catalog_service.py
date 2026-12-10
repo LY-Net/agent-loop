@@ -187,7 +187,35 @@ async def test_server_lifecycle():
     print("[PASS] 同步失败后 Server 状态为 ERROR")
 
     # --------------------------------------------------------
-    # 4. 断开 Server
+    # 4. 运行期传输错误只更新 CONNECTED 状态
+    # --------------------------------------------------------
+
+    repository.servers[server_id].status = ToolServerStatus.CONNECTED
+
+    marked_error = await service.mark_server_execution_error(
+        server_id
+    )
+
+    assert marked_error is True
+    assert (
+        repository.servers[server_id].status
+        == ToolServerStatus.ERROR
+    )
+
+    marked_again = await service.mark_server_execution_error(
+        server_id
+    )
+
+    assert marked_again is False
+    assert (
+        repository.servers[server_id].status
+        == ToolServerStatus.ERROR
+    )
+
+    print("[PASS] 运行期传输错误安全更新 Server 状态")
+
+    # --------------------------------------------------------
+    # 5. 断开 Server
     # --------------------------------------------------------
 
     disconnected = await service.disconnect_server(server_id)

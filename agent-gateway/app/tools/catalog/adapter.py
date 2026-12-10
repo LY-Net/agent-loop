@@ -336,6 +336,17 @@ class MCPToolAdapter:
         )
 
         runtime_metadata = dict(catalog_metadata)
+
+        execution_policy = {}
+        for source_key, target_key in (
+            ("tool_timeout_seconds", "timeout_seconds"),
+            ("tool_max_retries", "max_retries"),
+            ("tool_retry_backoff_seconds", "retry_backoff_seconds"),
+            ("tool_result_max_bytes", "max_result_bytes"),
+        ):
+            if source_key in connection_config:
+                execution_policy[target_key] = connection_config[source_key]
+
         runtime_metadata.update({
             "provider_type": "mcp",
             "tool_id": tool.tool_id,
@@ -349,6 +360,10 @@ class MCPToolAdapter:
                 None,
             ),
             "read_only": read_only,
+            # 覆盖远端 MCP 元数据中的同名字段，只有 Gateway 管理的
+            # Server 配置可以声明额外的重试安全性和执行策略。
+            "retry_safe": connection_config.get("retry_safe") is True,
+            "execution_policy": execution_policy,
         })
 
         definition = ToolDefinition(

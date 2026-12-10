@@ -26,7 +26,12 @@ from pydantic import (
     TypeAdapter,
 )
 
+from app.core.config import settings
 from app.llm.deepseek import deepseek_client
+from app.observability.recorder import (
+    observe_span,
+    sanitize_observation_data,
+)
 from app.planner.schemas import ExecutionStep, StepType
 
 
@@ -348,6 +353,23 @@ class ToolLoopHandler:
     # 3. Dispatcher 异常保护
     # ========================================================
 
+    @staticmethod
+    def _safe_error_text(error: Exception) -> str:
+        sanitized = sanitize_observation_data(str(error))
+        error_text = (
+            sanitized
+            if isinstance(sanitized, str)
+            else type(error).__name__
+        )
+
+        if len(error_text) <= settings.TOOL_ERROR_MAX_CHARS:
+            return error_text
+
+        return (
+            error_text[:settings.TOOL_ERROR_MAX_CHARS]
+            + "...<truncated>"
+        )
+
     async def _dispatch_safely(
         self,
         step,
@@ -379,20 +401,24 @@ class ToolLoopHandler:
             return result
 
         except Exception as exc:
-            logger.exception(
-                "Tool Loop 捕获工具执行异常：tool=%s",
+            logger.warning(
+                "Tool Loop 捕获工具执行异常：tool=%s, error_type=%s",
                 getattr(step, "name", None),
+                type(exc).__name__,
             )
 
-            error_text = f"{type(exc).__name__}: {exc}"
+            safe_message = self._safe_error_text(exc)
+            error_text = f"{type(exc).__name__}: {safe_message}"
 
             return {
                 "tool_name": getattr(step, "name", None),
                 "tool_id": None,
                 "provider_type": None,
                 "success": False,
+                "attempt_count": getattr(exc, "attempt_count", 1),
+                "retried": getattr(exc, "attempt_count", 1) > 1,
                 "result": {
-                    "error": str(exc),
+                    "error": safe_message,
                     "error_type": type(exc).__name__,
                 },
                 "normalized_result": {
@@ -433,6 +459,8 @@ class ToolLoopHandler:
             "tool_id": result.get("tool_id"),
             "provider_type": result.get("provider_type"),
             "success": success,
+            "attempt_count": result.get("attempt_count", 1),
+            "retried": result.get("retried", False),
             "output": normalized,
         }
 
@@ -677,7 +705,7 @@ class ToolLoopHandler:
         result["success"] = False
         result["has_loop_error"] = True
         result["loop_error"] = {
-            "error": str(error),
+            "error": cls._safe_error_text(error),
             "error_type": type(error).__name__,
         }
 
@@ -688,6 +716,60 @@ class ToolLoopHandler:
     # ========================================================
 
     async def handle(
+        self,
+        step,
+        context,
+    ) -> dict:
+        """记录整个工具循环，并委托给实际循环实现。"""
+
+        input_data = step.input_data or {}
+
+        async with observe_span(
+            "tool_loop",
+            "tool_loop",
+            {
+                "step_id": (
+                    str(step.step_id)
+                    if getattr(step, "step_id", None) is not None
+                    else None
+                ),
+                "query": input_data.get("query"),
+                "arguments": input_data.get("arguments", {}),
+                "required_capabilities": input_data.get(
+                    "required_capabilities",
+                    [],
+                ),
+                "max_tool_calls": self.max_tool_calls,
+            },
+        ) as loop_span:
+            result = await self._run_loop(step, context)
+            loop_span.set_output({
+                "loop_status": result.get("loop_status"),
+                "stop_reason": result.get("stop_reason"),
+                "tool_call_count": result.get("tool_call_count"),
+                "successful_tool_calls": result.get(
+                    "successful_tool_calls"
+                ),
+                "failed_tool_calls": result.get(
+                    "failed_tool_calls"
+                ),
+                "tools": [
+                    {
+                        "index": item.get("index"),
+                        "tool_name": item.get("tool_name"),
+                        "tool_id": item.get("tool_id"),
+                        "success": item.get("success"),
+                        "attempt_count": item.get("attempt_count"),
+                        "retried": item.get("retried"),
+                    }
+                    for item in result.get("tool_calls", [])
+                    if isinstance(item, dict)
+                ],
+            })
+
+            return result
+
+    async def _run_loop(
         self,
         step,
         context,
@@ -759,12 +841,29 @@ class ToolLoopHandler:
         while len(tool_history) < self.max_tool_calls:
 
             try:
-                decision = self._validate_decision(
-                    await self._decide_next_action(
-                        user_input=user_input,
-                        tool_history=tool_history,
+                async with observe_span(
+                    "tool_loop.llm_decision",
+                    "llm_decision",
+                    {
+                        "decision_index": len(tool_history),
+                        "previous_calls": [
+                            {
+                                "index": item.get("index"),
+                                "tool_name": item.get("tool_name"),
+                                "tool_id": item.get("tool_id"),
+                                "success": item.get("success"),
+                            }
+                            for item in tool_history
+                        ],
+                    },
+                ) as decision_span:
+                    decision = self._validate_decision(
+                        await self._decide_next_action(
+                            user_input=user_input,
+                            tool_history=tool_history,
+                        )
                     )
-                )
+                    decision_span.set_output(decision)
             except Exception as exc:
                 logger.warning(
                     "Agent Loop 决策无效，安全停止后续工具调用：%s",

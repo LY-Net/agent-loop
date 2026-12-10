@@ -1,6 +1,8 @@
 
+import asyncio
 from typing import Any, Dict, Optional, Set
 
+from app.core.config import settings
 from app.planner.schemas import (
     ExecutionPlan,
     ExecutionStep,
@@ -57,6 +59,10 @@ class ExecutionEngine:
         """
 
         self.registry = registry or executor_registry
+
+    EXECUTION_TIMEOUT_CONTEXT_KEY = (
+        "_agent_execution_timeout_seconds"
+    )
 
     # --------------------------------------------------
     # 1. 初始化执行上下文
@@ -320,7 +326,120 @@ class ExecutionEngine:
     # 7. 执行计划
     # --------------------------------------------------
 
+    @classmethod
+    def _resolve_execution_timeout(
+        cls,
+        shared_data: Optional[Dict[str, Any]],
+    ) -> float:
+        timeout_seconds = settings.AGENT_EXECUTION_TIMEOUT
+
+        if shared_data and cls.EXECUTION_TIMEOUT_CONTEXT_KEY in shared_data:
+            configured_timeout = shared_data[
+                cls.EXECUTION_TIMEOUT_CONTEXT_KEY
+            ]
+
+            if isinstance(configured_timeout, bool):
+                raise ValueError("Agent 执行超时必须是正数")
+
+            try:
+                configured_timeout = float(configured_timeout)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Agent 执行超时必须是正数") from exc
+
+            if configured_timeout <= 0:
+                raise ValueError("Agent 执行超时必须是正数")
+
+            # 请求级预算只能缩短全局上限，不能放大。
+            timeout_seconds = min(
+                configured_timeout,
+                settings.AGENT_EXECUTION_TIMEOUT,
+            )
+
+        return timeout_seconds
+
+    @staticmethod
+    def _mark_execution_timeout(
+        plan: ExecutionPlan,
+        timeout_seconds: float,
+    ) -> None:
+        error_data = {
+            "error": (
+                "Agent 执行超过总体时间预算："
+                f"{timeout_seconds:g} 秒"
+            ),
+            "error_type": "AgentExecutionTimeoutError",
+            "timeout_seconds": timeout_seconds,
+        }
+
+        for step in plan.steps:
+            if step.status == StepStatus.RUNNING:
+                step.status = StepStatus.FAILED
+                step.output_data = dict(error_data)
+            elif step.status == StepStatus.PENDING:
+                step.status = StepStatus.SKIPPED
+                step.output_data = {
+                    "reason": "Agent 总体执行超时，未再执行该步骤",
+                    "error_type": "AgentExecutionTimeoutError",
+                }
+
+        plan.status = PlanStatus.FAILED
+
+    @staticmethod
+    def _mark_execution_cancelled(plan: ExecutionPlan) -> None:
+        for step in plan.steps:
+            if step.status == StepStatus.RUNNING:
+                step.status = StepStatus.FAILED
+                step.output_data = {
+                    "error": "Agent 执行已被调用方取消",
+                    "error_type": "AgentExecutionCancelledError",
+                }
+            elif step.status == StepStatus.PENDING:
+                step.status = StepStatus.SKIPPED
+                step.output_data = {
+                    "reason": "Agent 执行已取消，未再执行该步骤",
+                    "error_type": "AgentExecutionCancelledError",
+                }
+
+        plan.status = PlanStatus.FAILED
+
     async def execute(
+        self,
+        plan: ExecutionPlan,
+        user_input: str,
+        run_id: Optional[str] = None,
+        trace_id: Optional[str] = None,
+        shared_data: Optional[Dict[str, Any]] = None,
+    ) -> ExecutionPlan:
+        """在总体时间预算内执行计划，并保留可诊断的超时状态。"""
+
+        timeout_seconds = self._resolve_execution_timeout(
+            shared_data
+        )
+        timeout_context = asyncio.timeout(timeout_seconds)
+
+        try:
+            async with timeout_context:
+                return await self._execute_plan(
+                    plan=plan,
+                    user_input=user_input,
+                    run_id=run_id,
+                    trace_id=trace_id,
+                    shared_data=shared_data,
+                )
+        except asyncio.CancelledError:
+            self._mark_execution_cancelled(plan)
+            raise
+        except TimeoutError:
+            if not timeout_context.expired():
+                raise
+
+            self._mark_execution_timeout(
+                plan,
+                timeout_seconds,
+            )
+            return plan
+
+    async def _execute_plan(
         self,
         plan: ExecutionPlan,
         user_input: str,

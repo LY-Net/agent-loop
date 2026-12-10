@@ -9,9 +9,11 @@ Tool Catalog Service
 4. Tool Catalog 与 Tool Embedding 事务协调。
 """
 
+import asyncio
 import math
 from typing import Any
 
+from app.core.config import settings
 from app.embedding.schemas import EmbeddingInput
 from app.embedding.spaces.service import EmbeddingSpaceService
 
@@ -311,6 +313,41 @@ class ToolCatalogService:
                 ToolServerStatus.DISCONNECTED,
             )
 
+    async def mark_server_execution_error(
+        self,
+        server_id: str,
+    ) -> bool:
+        """运行期传输错误耗尽重试后，将已连接 Server 标记为 ERROR。"""
+
+        if not server_id:
+            return False
+
+        # 工具发现和 Adapter 加载会开启只读事务；网络执行失败后先
+        # 结束它，避免在已有事务上再次 begin。
+        if self.session.in_transaction():
+            await self.session.rollback()
+
+        async with self.session.begin():
+            server = await self.repository.get_server(server_id)
+
+            if server is None:
+                return False
+
+            current_status = getattr(
+                server.status,
+                "value",
+                server.status,
+            )
+
+            # 不覆盖管理员主动禁用/断开或其他并发状态变化。
+            if current_status != ToolServerStatus.CONNECTED.value:
+                return False
+
+            return await self.repository.update_server_status(
+                server_id,
+                ToolServerStatus.ERROR,
+            )
+
     # =========================================================
     # 五、MCP 工具同步 + Embedding
     # =========================================================
@@ -374,11 +411,35 @@ class ToolCatalogService:
 
         # 将凭证引用传递给 Provider。
         # Provider 自行解析凭证，Catalog Service 不接触真实 Token。
-        discovered_tools = await self.provider.list_tools(
-            server_url,
-            transport=transport,
-            authentication_ref=server.authentication_ref,
+        configured_timeout = connection_config.get(
+            "discovery_timeout_seconds",
+            settings.MCP_REQUEST_TIMEOUT,
         )
+
+        try:
+            discovery_timeout = min(
+                float(configured_timeout),
+                settings.MCP_REQUEST_TIMEOUT,
+            )
+        except (TypeError, ValueError):
+            discovery_timeout = settings.MCP_REQUEST_TIMEOUT
+
+        if discovery_timeout <= 0:
+            discovery_timeout = settings.MCP_REQUEST_TIMEOUT
+
+        try:
+            async with asyncio.timeout(discovery_timeout):
+                discovered_tools = await self.provider.list_tools(
+                    server_url,
+                    transport=transport,
+                    authentication_ref=server.authentication_ref,
+                )
+        except TimeoutError as exc:
+            raise RuntimeError(
+                "MCP 工具发现超时，"
+                f"Server: {server.name}，"
+                f"上限: {discovery_timeout:g} 秒"
+            ) from exc
 
         catalog_tools: list[CatalogToolCreate] = []
 

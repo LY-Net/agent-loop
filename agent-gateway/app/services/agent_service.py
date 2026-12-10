@@ -40,6 +40,7 @@ from app.observability.context import (
 
 from app.observability.recorder import (
     SpanRecorder,
+    observe_span,
     record_event,
 )
 
@@ -526,10 +527,45 @@ class AgentService:
                 # 5. 根据 Intent Result 生成 Execution Plan
                 # --------------------------------------------------
 
-                execution_plan = execution_planner.build_plan(
-                    intent_result,
-                    current_input,
-                )
+                async with observe_span(
+                    "planner",
+                    "planner",
+                    {
+                        "intent": intent_result.final_intent,
+                        "intent_status": intent_result.status,
+                        "user_input_length": len(current_input),
+                    },
+                ) as planner_span:
+                    execution_plan = execution_planner.build_plan(
+                        intent_result,
+                        current_input,
+                    )
+
+                    execution_plan_validator.validate(
+                        intent_result,
+                        execution_plan,
+                    )
+
+                    planner_span.set_output({
+                        "plan_id": str(execution_plan.plan_id),
+                        "intent": execution_plan.intent_name,
+                        "execution_mode": (
+                            execution_plan.execution_mode
+                        ),
+                        "status": execution_plan.status,
+                        "steps": [
+                            {
+                                "step_id": str(step.step_id),
+                                "step_type": step.step_type,
+                                "name": step.name,
+                                "depends_on": [
+                                    str(item)
+                                    for item in step.depends_on or []
+                                ],
+                            }
+                            for step in execution_plan.steps
+                        ],
+                    })
 
                 # --------------------------------------------------
                 # 6. 校验 Execution Plan
@@ -584,11 +620,6 @@ class AgentService:
                     )
 
                 print("========================================\n")
-
-                execution_plan_validator.validate(
-                    intent_result,
-                    execution_plan,
-                )
 
                 # --------------------------------------------------
                 # 7. 记录计划生成事件

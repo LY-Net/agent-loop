@@ -3,6 +3,7 @@ import json
 from typing import Any
 
 from app.llm.deepseek import deepseek_client
+from app.observability.recorder import observe_span
 
 
 class LLMGenerationHandler:
@@ -191,6 +192,45 @@ class LLMGenerationHandler:
         ]
 
     async def handle(
+        self,
+        step,
+        context,
+    ) -> dict[str, Any]:
+        """记录最终回答生成阶段，并委托给实际生成实现。"""
+
+        async with observe_span(
+            "llm_generation",
+            "llm",
+            {
+                "step_id": (
+                    str(step.step_id)
+                    if getattr(step, "step_id", None) is not None
+                    else None
+                ),
+                "dependency_ids": [
+                    str(item)
+                    for item in step.depends_on or []
+                ],
+                "user_input_length": len(context.user_input or ""),
+            },
+        ) as generation_span:
+            result = await self._run_generation(step, context)
+            answer = result.get("answer")
+            generation_span.set_output({
+                "model": result.get("model"),
+                "finish_reason": result.get("finish_reason"),
+                "usage": result.get("usage"),
+                "tool_status": result.get("tool_status"),
+                "answer_preview": (
+                    answer[:500]
+                    if isinstance(answer, str)
+                    else None
+                ),
+            })
+
+            return result
+
+    async def _run_generation(
         self,
         step,
         context,

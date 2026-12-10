@@ -2,6 +2,7 @@
 from functools import lru_cache
 from urllib.parse import quote_plus
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,6 +23,16 @@ class Settings(BaseSettings):
     # LLM Request Settings
     DEEPSEEK_TIMEOUT: float = 30.0
     DEEPSEEK_MAX_RETRIES: int = 2
+
+    # Agent / Tool reliability
+    AGENT_EXECUTION_TIMEOUT: float = Field(default=120.0, gt=0)
+    TOOL_DISCOVERY_TIMEOUT: float = Field(default=30.0, gt=0)
+    TOOL_EXECUTION_TIMEOUT: float = Field(default=30.0, gt=0)
+    TOOL_MAX_RETRIES: int = Field(default=1, ge=0, le=10)
+    TOOL_RETRY_BACKOFF: float = Field(default=0.2, ge=0)
+    TOOL_RESULT_MAX_BYTES: int = Field(default=1_000_000, ge=1024)
+    TOOL_ERROR_MAX_CHARS: int = Field(default=4000, ge=256)
+    MCP_REQUEST_TIMEOUT: float = Field(default=30.0, gt=0)
 
     # Embedding
     EMBEDDING_PROVIDER: str = "local_bge"  # 选择 Embedding Provide
