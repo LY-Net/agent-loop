@@ -17,3 +17,9 @@ from app.models.tool_catalog import (
 from app.models.embedding_space import (
     EmbeddingSpaceRecord,
 )
+from app.models.evaluation import (
+    EvaluationDataset,
+    EvaluationCase,
+    EvaluationRun,
+    EvaluationResult,
+)

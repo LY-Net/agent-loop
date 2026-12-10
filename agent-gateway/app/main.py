@@ -12,6 +12,7 @@ from app.api.v1.agent import router as agent_router
 from app.api.v1.traces import router as trace_router
 from app.api.tool_servers import router as tool_server_router
 from app.api.v1.rag import router as rag_router
+from app.api.v1.evaluations import router as evaluation_router
 
 from app.db.session import AsyncSessionLocal, close_db
 
@@ -167,6 +168,7 @@ app.include_router(trace_router)
 app.include_router(tool_server_router)
 app.include_router(rag_router)
 app.include_router(tool_discovery_router)
+app.include_router(evaluation_router)
 
 @app.get("/health")
 async def health_check():
