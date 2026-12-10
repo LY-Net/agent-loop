@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     APP_PORT: int = 8080
 
     # Admin API. Empty keeps local development backward-compatible.
-    ADMIN_API_TOKEN: str = ""
+    ADMIN_API_TOKEN: str = "123456"
 
     # DeepSeek Model
     DEEPSEEK_API_KEY: str = ""
