@@ -4,7 +4,7 @@ Tool Loop 主流程与安全边界回归测试。
 覆盖：
 1. AgentService 创建的正式 ExecutionEngine 注册 ToolLoopHandler。
 2. 正式装配路径可以连续执行两个工具并生成最终回答。
-3. Planner 和 LLM 两处 in_your_plan=false 都会在 Dispatcher 前停止。
+3. Planner、LLM 决策和结构化工具结果三处 in_your_plan=false 防护。
 4. 动态 clarify 会把 ExecutionPlan 切换为 NEED_CLARIFICATION。
 5. max_tool_calls、重复调用和非法决策结构受到限制。
 6. 动态澄清状态使用 AgentService 的统一会话保存入口。
@@ -222,6 +222,42 @@ async def test_in_your_plan_guards():
     assert next_result["stop_reason"] == "out_of_plan"
     assert next_result["tool_call_count"] == 1
     assert len(next_dispatcher.calls) == 1
+
+    result_dispatcher = MockDispatcher([
+        build_tool_result(
+            "find_city",
+            {
+                "matches": [
+                    {
+                        "city_slug": "unsupported-city",
+                        "in_your_plan": False,
+                    }
+                ]
+            },
+        )
+    ])
+    result_loop = MockDecisionLoop(result_dispatcher, [])
+
+    result_guard = await result_loop.handle(
+        build_tool_step(),
+        ExecutionContext(user_input="测试工具结果计划边界"),
+    )
+
+    assert result_guard["stop_reason"] == "out_of_plan"
+    assert result_guard["tool_call_count"] == 1
+    assert len(result_dispatcher.calls) == 1
+
+    assert ToolLoopHandler._result_is_out_of_plan({
+        "success": True,
+        "output": {
+            "data": {
+                "matches": [
+                    {"in_your_plan": False},
+                    {"in_your_plan": True},
+                ]
+            }
+        },
+    }) is False
 
 
 async def test_dynamic_clarification_stops_plan():
@@ -481,6 +517,29 @@ async def test_mcp_read_only_policy():
         is True
     )
 
+    class MockTextContent:
+        def model_dump(self, **kwargs):
+            return {
+                "type": "text",
+                "text": '{"city_slug":"salt-lake-county-ut"}',
+            }
+
+    normalized_result = MCPProvider._normalize_result(
+        SimpleNamespace(
+            structured_content={},
+            content=[MockTextContent()],
+            is_error=False,
+        )
+    )
+
+    assert normalized_result["structured_content"] == {}
+    assert normalized_result["content"] == [
+        {
+            "type": "text",
+            "text": '{"city_slug":"salt-lake-county-ut"}',
+        }
+    ]
+
     tools = {
         "read": SimpleNamespace(
             tool_id="read",
@@ -562,7 +621,7 @@ async def main():
 
     print("[PASS] AgentService 正式装配 ToolLoopHandler")
     print("[PASS] 两工具连续调用及结果引用")
-    print("[PASS] in_your_plan 两层调用边界")
+    print("[PASS] in_your_plan 三层调用边界")
     print("[PASS] 动态澄清状态传播")
     print("[PASS] 最大调用、重复调用和非法决策防护")
     print("[PASS] 澄清会话统一保存入口")

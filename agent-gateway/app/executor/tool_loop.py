@@ -446,6 +446,44 @@ class ToolLoopHandler:
 
         return record
 
+    @classmethod
+    def _result_is_out_of_plan(
+        cls,
+        record: dict,
+    ) -> bool:
+        """
+        检查成功工具的结构化数据是否明确全部位于计划外。
+
+        只读取标准化结果的 data，不把文本内容中的同名字段当成
+        执行控制信号。多个候选中只要存在一个 in_your_plan=true，
+        就仍允许 Agent 继续处理该有效候选。
+        """
+
+        if record.get("success") is not True:
+            return False
+
+        output = record.get("output")
+
+        if not isinstance(output, dict):
+            return False
+
+        flags: list[bool] = []
+
+        def collect(value: Any) -> None:
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if key == "in_your_plan" and isinstance(item, bool):
+                        flags.append(item)
+                    else:
+                        collect(item)
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item)
+
+        collect(output.get("data"))
+
+        return bool(flags) and not any(flags)
+
     # ========================================================
     # 5. LLM 下一步决策
     # ========================================================
@@ -691,12 +729,18 @@ class ToolLoopHandler:
             context,
         )
 
-        tool_history.append(
-            self._build_tool_record(
-                index=1,
-                result=first_result,
-            )
+        first_record = self._build_tool_record(
+            index=1,
+            result=first_result,
         )
+        tool_history.append(first_record)
+
+        if self._result_is_out_of_plan(first_record):
+            return self._build_loop_result(
+                tool_history=tool_history,
+                stop_reason="out_of_plan",
+                loop_status="stopped",
+            )
 
         first_input = step.input_data or {}
 
@@ -842,12 +886,15 @@ class ToolLoopHandler:
                 context,
             )
 
-            tool_history.append(
-                self._build_tool_record(
-                    index=len(tool_history) + 1,
-                    result=next_result,
-                )
+            next_record = self._build_tool_record(
+                index=len(tool_history) + 1,
+                result=next_result,
             )
+            tool_history.append(next_record)
+
+            if self._result_is_out_of_plan(next_record):
+                stop_reason = "out_of_plan"
+                break
 
         else:
             stop_reason = "max_tool_calls"

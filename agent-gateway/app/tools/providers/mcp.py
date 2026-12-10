@@ -64,6 +64,35 @@ class MCPProvider(BaseToolProvider):
         return normalized
 
     @staticmethod
+    def _normalize_content(content: Any) -> list[Any]:
+        """把 MCP SDK 内容块转换为 JSON 可序列化结构。"""
+
+        if content is None:
+            return []
+
+        items = content if isinstance(content, list) else [content]
+        normalized = []
+
+        for item in items:
+            if isinstance(item, dict):
+                normalized.append(dict(item))
+                continue
+
+            model_dump = getattr(item, "model_dump", None)
+
+            if callable(model_dump):
+                normalized.append(model_dump(
+                    mode="json",
+                    by_alias=True,
+                    exclude_none=True,
+                ))
+                continue
+
+            normalized.append(item)
+
+        return normalized
+
+    @staticmethod
     def _validate_url(server_url: str) -> None:
         """校验 MCP Server URL。"""
 
@@ -124,22 +153,36 @@ class MCPProvider(BaseToolProvider):
         """将 MCP CallToolResult 转换为统一结果格式。"""
 
         if isinstance(result, dict):
-            structured_content = (
-                result.get("structured_content")
-                or result.get("structuredContent")
+            structured_content = result.get(
+                "structured_content"
             )
-            content = result.get("content", [])
+            if structured_content is None:
+                structured_content = result.get(
+                    "structuredContent"
+                )
+            content = MCPProvider._normalize_content(
+                result.get("content", [])
+            )
             is_error = (
                 result.get("is_error")
                 if "is_error" in result
                 else result.get("isError", False)
             )
         else:
-            structured_content = (
-                getattr(result, "structured_content", None)
-                or getattr(result, "structuredContent", None)
+            structured_content = getattr(
+                result,
+                "structured_content",
+                None,
             )
-            content = getattr(result, "content", [])
+            if structured_content is None:
+                structured_content = getattr(
+                    result,
+                    "structuredContent",
+                    None,
+                )
+            content = MCPProvider._normalize_content(
+                getattr(result, "content", [])
+            )
             is_error = getattr(
                 result,
                 "is_error",
