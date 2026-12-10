@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
+from app.api.admin_auth import require_admin_access
 
 from app.embedding.dependencies import get_embedding_space_service
 from app.embedding.spaces.service import EmbeddingSpaceService
@@ -18,6 +19,7 @@ from app.tools.discovery.service import ToolDiscoveryService
 router = APIRouter(
     prefix="/tool-discovery",
     tags=["Tool Discovery"],
+    dependencies=[Depends(require_admin_access)],
 )
 
 

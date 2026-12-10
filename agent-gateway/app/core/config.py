@@ -15,6 +15,9 @@ class Settings(BaseSettings):
     APP_HOST: str = "0.0.0.0"
     APP_PORT: int = 8080
 
+    # Admin API. Empty keeps local development backward-compatible.
+    ADMIN_API_TOKEN: str = ""
+
     # DeepSeek Model
     DEEPSEEK_API_KEY: str = ""
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"

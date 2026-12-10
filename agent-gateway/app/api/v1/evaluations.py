@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
+from app.api.admin_auth import require_admin_access
 from app.evaluation.schemas import (
     EvaluationCaseCreate,
     EvaluationCaseResponse,
@@ -21,6 +22,7 @@ from app.evaluation.service import EvaluationService
 router = APIRouter(
     prefix="/evaluations",
     tags=["Agent Evaluation"],
+    dependencies=[Depends(require_admin_access)],
 )
 
 

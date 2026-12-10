@@ -6,6 +6,7 @@ from fastapi.encoders import jsonable_encoder
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
+from app.api.admin_auth import require_admin_access
 
 from app.tools.catalog.repository import ToolCatalogRepository
 from app.tools.catalog.service import ToolCatalogService
@@ -17,6 +18,7 @@ from app.embedding.spaces.service import EmbeddingSpaceService
 router = APIRouter(
     prefix="/tool-servers",
     tags=["Tool Server Management"],
+    dependencies=[Depends(require_admin_access)],
 )
 
 

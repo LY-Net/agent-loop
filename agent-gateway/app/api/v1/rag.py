@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
+from app.api.admin_auth import require_admin_access
 
 from app.rag.service import RagService
 from app.rag.hybrid import RagHybridSearchService
@@ -17,6 +18,7 @@ from app.rag.schemas import (
 router = APIRouter(
     prefix="/rag",
     tags=["RAG"],
+    dependencies=[Depends(require_admin_access)],
 )
 
 
