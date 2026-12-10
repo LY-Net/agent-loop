@@ -1,8 +1,8 @@
 
 from enum import Enum
-from typing import Any
+from typing import Any, Self
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, model_validator
 
 
 # ==========================================
@@ -132,6 +132,34 @@ class IntentEntity(BaseModel):
     )
 
 
+class SecondaryIntent(BaseModel):
+    """同一请求中除主意图外需要保留的次级意图。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    intent_name: str = Field(
+        min_length=1,
+        description="次级意图名称，使用英文 snake_case",
+    )
+    description: str = Field(
+        default="",
+        description="次级意图描述",
+    )
+    confidence: float = Field(
+        ge=0,
+        le=1,
+        description="次级意图置信度",
+    )
+    parameters: dict[str, Any] = Field(
+        default_factory=dict,
+        description="次级意图明确提供的参数",
+    )
+    required_capabilities: list[str] = Field(
+        default_factory=list,
+        description="完成次级意图所需能力",
+    )
+
+
 class IntentFineResult(BaseModel):
     """
     意图精筛结果
@@ -162,6 +190,16 @@ class IntentFineResult(BaseModel):
     parameters: dict[str, Any] = Field(
         default_factory=dict,
         description="任务执行参数"
+    )
+
+    missing_parameters: list[str] = Field(
+        default_factory=list,
+        description="执行前必须由用户补充的参数名称",
+    )
+
+    secondary_intents: list[SecondaryIntent] = Field(
+        default_factory=list,
+        description="同一请求中识别出的次级意图",
     )
 
     required_capabilities: list[str] = Field(
@@ -198,6 +236,61 @@ class IntentFineResult(BaseModel):
         default="",
         description="精筛判断依据"
     )
+
+    @model_validator(mode="after")
+    def normalize_contract(self) -> Self:
+        """保证所有构造入口遵循同一 Intent 执行契约。"""
+
+        self.missing_parameters = list(dict.fromkeys(
+            item.strip()
+            for item in self.missing_parameters
+            if item and item.strip()
+        ))
+        self.required_capabilities = list(dict.fromkeys(
+            item.strip()
+            for item in self.required_capabilities
+            if item and item.strip()
+        ))
+
+        if self.execution_mode == ExecutionMode.RAG:
+            self.need_rag = True
+        elif self.execution_mode == ExecutionMode.TOOL:
+            self.need_tool = True
+        elif self.execution_mode == ExecutionMode.HYBRID:
+            self.need_rag = True
+            self.need_tool = True
+
+        if self.execution_mode != ExecutionMode.PLANNING:
+            if self.need_rag and self.need_tool:
+                self.execution_mode = ExecutionMode.HYBRID
+            elif self.need_tool:
+                self.execution_mode = ExecutionMode.TOOL
+            elif self.need_rag:
+                self.execution_mode = ExecutionMode.RAG
+            else:
+                self.execution_mode = ExecutionMode.DIRECT
+
+        if self.missing_parameters:
+            self.need_clarification = True
+
+        if self.need_clarification:
+            question = str(self.clarification_question or "").strip()
+
+            if not question and self.missing_parameters:
+                question = (
+                    "请补充以下必要信息："
+                    + "、".join(self.missing_parameters)
+                    + "。"
+                )
+
+            self.clarification_question = (
+                question
+                or "请补充完成该任务所需的必要信息。"
+            )
+        else:
+            self.clarification_question = None
+
+        return self
 
 
 # ==========================================

@@ -66,7 +66,16 @@ system、unknown。
 
 参数名称应尽量清晰、稳定，便于后续 Agent 使用。
 
-6. required_capabilities
+6. missing_parameters
+只列出执行任务不可缺少、且无法从工具或上下文可靠获取的参数名称。
+可选参数不得列入。没有缺失参数时返回空数组。
+
+7. secondary_intents
+当用户明确要求同时完成多个目标时，保留主意图之外的次级意图。
+每项包含 intent_name、description、confidence、parameters 和
+required_capabilities。单一意图时返回空数组。
+
+8. required_capabilities
 列出完成任务所需的能力。
 例如：
 - knowledge_retrieval
@@ -81,7 +90,7 @@ system、unknown。
 
 只列出确实需要的能力，不要为了丰富结果而随意添加。
 
-7. execution_mode
+9. execution_mode
 必须从以下值中选择一个：
 
 direct：可以直接回答，不需要外部数据或工具。
@@ -90,20 +99,20 @@ tool：需要调用外部工具或业务系统。
 hybrid：同时需要知识检索和工具调用。
 planning：需要先制定多步骤执行计划。
 
-8. need_rag
+10. need_rag
 是否需要知识库检索。
 
-9. need_tool
+11. need_tool
 是否需要调用外部工具或业务系统。
 
-10. need_clarification
+12. need_clarification
 是否需要向用户追问必要信息。
 
-11. clarification_question
+13. clarification_question
 如果确实需要追问，给出一个简洁、明确的问题。
 如果不需要追问，返回 null。
 
-12. reason
+14. reason
 解释判断依据，简明扼要。
 
 二、执行模式判断规则
@@ -142,6 +151,8 @@ planning：需要先制定多步骤执行计划。
     "confidence": 0.9,
     "entities": [],
     "parameters": {},
+    "missing_parameters": [],
+    "secondary_intents": [],
     "required_capabilities": [],
     "execution_mode": "direct",
     "need_rag": false,
@@ -189,6 +200,100 @@ class FineIntentRecognizer:
             raise ValueError("模型返回的 JSON 顶层必须是对象")
 
         return result
+
+    @staticmethod
+    def _normalize_raw_result(
+        raw_result: dict[str, Any],
+    ) -> dict[str, Any]:
+        """统一模型容易产生分歧的模式、标志和澄清字段。"""
+
+        normalized = dict(raw_result)
+        normalized.setdefault("entities", [])
+        normalized.setdefault("parameters", {})
+        normalized.setdefault("missing_parameters", [])
+        normalized.setdefault("secondary_intents", [])
+        normalized.setdefault("required_capabilities", [])
+
+        def normalize_string_list(
+            field_name: str,
+        ) -> list[str]:
+            value = normalized[field_name]
+
+            if value is None:
+                return []
+
+            if not isinstance(value, list):
+                raise ValueError(
+                    f"{field_name} 必须是数组"
+                )
+
+            return list(dict.fromkeys(
+                str(item).strip()
+                for item in value
+                if item and str(item).strip()
+            ))
+
+        missing_parameters = normalize_string_list(
+            "missing_parameters"
+        )
+        normalized["missing_parameters"] = missing_parameters
+
+        capabilities = normalize_string_list(
+            "required_capabilities"
+        )
+        normalized["required_capabilities"] = capabilities
+
+        mode = str(normalized.get("execution_mode", "direct"))
+        need_rag = normalized.get("need_rag") is True
+        need_tool = normalized.get("need_tool") is True
+
+        if mode == "rag":
+            need_rag = True
+        elif mode == "tool":
+            need_tool = True
+        elif mode == "hybrid":
+            need_rag = True
+            need_tool = True
+
+        # planning 表示由后续 Planner 选择可执行路径；其他模式必须与
+        # 实际依赖的 RAG/Tool 标志保持一致。
+        if mode != "planning":
+            if need_rag and need_tool:
+                mode = "hybrid"
+            elif need_tool:
+                mode = "tool"
+            elif need_rag:
+                mode = "rag"
+            else:
+                mode = "direct"
+
+        normalized["execution_mode"] = mode
+        normalized["need_rag"] = need_rag
+        normalized["need_tool"] = need_tool
+
+        need_clarification = (
+            normalized.get("need_clarification") is True
+            or bool(missing_parameters)
+        )
+        normalized["need_clarification"] = need_clarification
+
+        if need_clarification:
+            question = str(
+                normalized.get("clarification_question") or ""
+            ).strip()
+
+            if not question and missing_parameters:
+                question = (
+                    "请补充以下必要信息："
+                    + "、".join(missing_parameters)
+                    + "。"
+                )
+
+            normalized["clarification_question"] = question or None
+        else:
+            normalized["clarification_question"] = None
+
+        return normalized
 
     async def recognize(
         self,
@@ -257,7 +362,9 @@ class FineIntentRecognizer:
                 max_tokens=1200,
             )
 
-            raw_result = self._extract_json(response.content)
+            raw_result = self._normalize_raw_result(
+                self._extract_json(response.content)
+            )
 
             result = IntentFineResult.model_validate(raw_result)
 

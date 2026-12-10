@@ -6,6 +6,7 @@ from app.intent.schemas import (
     IntentCandidate,
     CoarseIntentResult,
     IntentEntity,
+    SecondaryIntent,
     IntentFineResult,
     IntentResult,
 )
@@ -32,6 +33,7 @@ __all__ = [
     "IntentCandidate",
     "CoarseIntentResult",
     "IntentEntity",
+    "SecondaryIntent",
     "IntentFineResult",
     "IntentResult",
     "CoarseIntentRecognizer",

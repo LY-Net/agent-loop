@@ -165,10 +165,14 @@ def test_planning():
     )
     plan_validator.validate(plan)
     print("Plan Validation: PASSED")
-    assert plan.steps[0].step_type == StepType.TASK_PLANNING
-    assert plan.steps[1].step_type == StepType.LLM_GENERATION
+    assert len(plan.steps) == 1
+    assert plan.steps[0].step_type == StepType.LLM_GENERATION
+    assert all(
+        step.step_type != StepType.TASK_PLANNING
+        for step in plan.steps
+    )
 
-    print_plan("PLANNING", plan)
+    print_plan("PLANNING（当前可执行路径）", plan)
 
 
 def test_need_rag():

@@ -45,6 +45,11 @@ class ExecutionPlanner:
         user_input: str,
     ) -> ExecutionPlan:
 
+        user_input = str(user_input or "").strip()
+
+        if not user_input:
+            raise ValueError("Cannot build plan from empty user input")
+
         # ----------------------------------------------------
         # 1.1 意图识别失败，不能生成执行计划
         # ----------------------------------------------------
@@ -55,6 +60,11 @@ class ExecutionPlanner:
             )
 
         fine = intent_result.fine
+        missing_parameters = (
+            list(fine.missing_parameters or [])
+            if fine is not None
+            else []
+        )
 
         # ----------------------------------------------------
         # 1.2 判断是否需要用户补充信息
@@ -62,6 +72,8 @@ class ExecutionPlanner:
 
         need_clarification = (
             intent_result.need_clarification
+            or intent_result.status == IntentStatus.UNCERTAIN
+            or bool(missing_parameters)
             or (
                 fine is not None
                 and fine.need_clarification
@@ -77,6 +89,18 @@ class ExecutionPlanner:
                     if fine is not None
                     else None
                 )
+                or (
+                    "请补充以下必要信息："
+                    + "、".join(missing_parameters)
+                    + "。"
+                    if missing_parameters
+                    else None
+                )
+                or (
+                    "请确认您的任务目标后再继续执行。"
+                    if intent_result.status == IntentStatus.UNCERTAIN
+                    else None
+                )
                 or "请补充必要信息。"
             )
 
@@ -87,6 +111,10 @@ class ExecutionPlanner:
                 status=PlanStatus.NEED_CLARIFICATION,
                 need_clarification=True,
                 clarification_question=question,
+                metadata={
+                    "missing_parameters": missing_parameters,
+                    "confidence": intent_result.total_confidence,
+                },
                 steps=[
                     ExecutionStep(
                         step_type=StepType.CLARIFY,
@@ -166,9 +194,24 @@ class ExecutionPlanner:
 
         elif mode == ExecutionMode.PLANNING:
 
-            steps = self._build_planning_steps(
-                user_input
-            )
+            # 当前执行引擎没有 TASK_PLANNING Handler。复杂任务使用
+            # 已有 Tool Loop 动态决定后续工具；纯生成任务直接交给 LLM。
+            if fine.need_rag and fine.need_tool:
+                steps = self._build_hybrid_steps(
+                    user_input,
+                    required_capabilities,
+                    tool_arguments,
+                )
+            elif fine.need_tool:
+                steps = self._build_tool_steps(
+                    user_input,
+                    required_capabilities,
+                    tool_arguments,
+                )
+            elif fine.need_rag:
+                steps = self._build_rag_steps(user_input)
+            else:
+                steps = self._build_direct_steps(user_input)
 
         else:
             raise ValueError(
@@ -284,6 +327,15 @@ class ExecutionPlanner:
                 "need_rag": fine.need_rag,
                 "need_tool": fine.need_tool,
                 "tool_arguments": tool_arguments,
+                "entities": [
+                    item.model_dump(mode="json")
+                    for item in fine.entities
+                ],
+                "missing_parameters": missing_parameters,
+                "secondary_intents": [
+                    item.model_dump(mode="json")
+                    for item in fine.secondary_intents
+                ],
             },
         )
 

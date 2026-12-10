@@ -39,7 +39,7 @@ def make_step(step_type, name):
 def make_plan(steps):
     return ExecutionPlan(
         plan_id=str(uuid4()),
-        intent_name="GENERAL",
+        intent_name="sales_analysis",
         execution_mode=ExecutionMode.DIRECT,
         description="Contract test",
         status=PlanStatus.CREATED,

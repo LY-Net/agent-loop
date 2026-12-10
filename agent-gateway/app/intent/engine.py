@@ -1,10 +1,12 @@
 
 import logging
 from app.observability.recorder import (
-    SpanRecorder,
+    observe_span,
     record_event,
 )
+from app.observability.context import trace_id_var, run_id_var
 from app.intent.schemas import (
+    CoarseIntentResult,
     IntentCategory,
     IntentStatus,
     IntentResult,
@@ -75,15 +77,19 @@ class IntentEngine:
 
         事件记录失败不能覆盖原始业务异常。
         """
+        if not trace_id_var.get() or not run_id_var.get():
+            return
+
         try:
             await record_event(
                 event_type=event_type,
                 event_data=event_data,
             )
-        except Exception:
-            logger.exception(
-                "Intent Engine 事件记录失败: %s",
+        except Exception as exc:
+            logger.warning(
+                "Intent Engine 事件记录失败: %s, error_type=%s",
                 event_type,
+                type(exc).__name__,
             )
 
     @staticmethod
@@ -103,14 +109,20 @@ class IntentEngine:
         ):
             status = IntentStatus.UNCERTAIN
 
+        need_clarification = status == IntentStatus.UNCERTAIN
+
         return IntentResult(
             status=status,
             coarse=coarse_result,
             fine=None,
             final_intent=final_intent,
             total_confidence=coarse_result.confidence,
-            need_clarification=False,
-            clarification_question=None,
+            need_clarification=need_clarification,
+            clarification_question=(
+                "请再具体说明您希望完成的任务。"
+                if need_clarification
+                else None
+            ),
         )
 
     @staticmethod
@@ -120,8 +132,6 @@ class IntentEngine:
     ) -> IntentResult:
         """整合粗粒度与精细识别结果。"""
 
-        confidence = fine_result.confidence
-
         # 两阶段结果都参与最终置信度评估。
         # 采用较低值，避免其中一个阶段过度自信。
         total_confidence = min(
@@ -129,7 +139,15 @@ class IntentEngine:
             fine_result.confidence,
         )
 
-        if fine_result.need_clarification:
+        missing_parameters = list(
+            fine_result.missing_parameters or []
+        )
+        need_clarification = (
+            fine_result.need_clarification
+            or bool(missing_parameters)
+        )
+
+        if need_clarification:
             status = IntentStatus.NEED_CLARIFICATION
 
         elif (
@@ -141,16 +159,33 @@ class IntentEngine:
         else:
             status = IntentStatus.SUCCESS
 
+        clarification_question = fine_result.clarification_question
+
+        if need_clarification and not clarification_question:
+            clarification_question = (
+                "请补充以下必要信息："
+                + "、".join(missing_parameters)
+                + "。"
+                if missing_parameters
+                else "请补充完成该任务所需的必要信息。"
+            )
+
+        if status == IntentStatus.UNCERTAIN:
+            need_clarification = True
+            clarification_question = (
+                clarification_question
+                or "请确认您的任务目标是否为："
+                f"{fine_result.intent_description or fine_result.primary_intent}。"
+            )
+
         return IntentResult(
             status=status,
             coarse=coarse_result,
             fine=fine_result,
             final_intent=fine_result.primary_intent,
             total_confidence=total_confidence,
-            need_clarification=fine_result.need_clarification,
-            clarification_question=(
-                fine_result.clarification_question
-            ),
+            need_clarification=need_clarification,
+            clarification_question=clarification_question,
         )
 
 
@@ -213,7 +248,7 @@ class IntentEngine:
         )
 
         try:
-            async with SpanRecorder(
+            async with observe_span(
                 span_name="intent_recognition",
                 span_type="intent",
                 input_data={
@@ -222,7 +257,7 @@ class IntentEngine:
             ) as intent_span:
 
                 # 第一阶段：粗粒度识别
-                async with SpanRecorder(
+                async with observe_span(
                     span_name="intent_coarse",
                     span_type="llm",
                     input_data={
@@ -244,7 +279,7 @@ class IntentEngine:
                         coarse_output
                     )
 
-                await record_event(
+                await self._safe_record_event(
                     event_type="intent.coarse.completed",
                     event_data=coarse_output,
                 )
@@ -258,7 +293,7 @@ class IntentEngine:
                 # 第二阶段：判断是否需要精细识别
                 if self._should_run_fine(coarse_result):
 
-                    async with SpanRecorder(
+                    async with observe_span(
                         span_name="intent_fine",
                         span_type="llm",
                         input_data={
@@ -282,7 +317,7 @@ class IntentEngine:
                             fine_output
                         )
 
-                    await record_event(
+                    await self._safe_record_event(
                         event_type="intent.fine.completed",
                         event_data=fine_output,
                     )
@@ -310,7 +345,7 @@ class IntentEngine:
                     final_output
                 )
 
-                await record_event(
+                await self._safe_record_event(
                     event_type="intent.recognition.completed",
                     event_data=final_output,
                 )
@@ -320,7 +355,10 @@ class IntentEngine:
 
 
         except Exception as exc:
-            logger.exception("Intent Engine 执行失败")
+            logger.warning(
+                "Intent Engine 执行失败: error_type=%s",
+                type(exc).__name__,
+            )
             await self._safe_record_event(
                 event_type="intent.recognition.failed",
                 event_data={
@@ -328,6 +366,17 @@ class IntentEngine:
                     "error_message": str(exc)[:500],
                 },
             )
+
+            if coarse_result is None:
+                coarse_result = CoarseIntentResult(
+                    category=IntentCategory.OTHER,
+                    confidence=0.0,
+                    need_fine=True,
+                    reason=(
+                        "意图识别执行失败: "
+                        f"{type(exc).__name__}"
+                    ),
+                )
 
             return IntentResult(
                 status=IntentStatus.FAILED,
