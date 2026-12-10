@@ -30,6 +30,40 @@ class MCPProvider(BaseToolProvider):
     """远程 MCP Server Provider。"""
 
     @staticmethod
+    def _normalize_annotations(annotations: Any) -> dict[str, Any]:
+        """把 MCP ToolAnnotations 转换为可持久化字典。"""
+
+        if annotations is None:
+            return {}
+
+        if isinstance(annotations, dict):
+            return dict(annotations)
+
+        model_dump = getattr(annotations, "model_dump", None)
+
+        if callable(model_dump):
+            return model_dump(
+                mode="json",
+                by_alias=True,
+                exclude_none=True,
+            )
+
+        normalized = {}
+
+        for attribute, key in (
+            ("read_only_hint", "readOnlyHint"),
+            ("destructive_hint", "destructiveHint"),
+            ("idempotent_hint", "idempotentHint"),
+            ("open_world_hint", "openWorldHint"),
+        ):
+            value = getattr(annotations, attribute, None)
+
+            if value is not None:
+                normalized[key] = value
+
+        return normalized
+
+    @staticmethod
     def _validate_url(server_url: str) -> None:
         """校验 MCP Server URL。"""
 
@@ -53,6 +87,8 @@ class MCPProvider(BaseToolProvider):
                 or tool.get("inputSchema")
                 or {}
             )
+            metadata = dict(tool.get("metadata") or {})
+            annotations = tool.get("annotations")
         else:
             name = getattr(tool, "name", None)
             description = getattr(tool, "description", None)
@@ -61,14 +97,26 @@ class MCPProvider(BaseToolProvider):
                 or getattr(tool, "inputSchema", None)
                 or {}
             )
+            metadata = dict(
+                getattr(tool, "metadata", None) or {}
+            )
+            annotations = getattr(tool, "annotations", None)
 
         if not name:
             raise ValueError("MCP Tool 缺少 name 字段")
+
+        normalized_annotations = (
+            MCPProvider._normalize_annotations(annotations)
+        )
+
+        if normalized_annotations:
+            metadata["annotations"] = normalized_annotations
 
         return {
             "name": name,
             "description": description or "",
             "input_schema": input_schema,
+            "metadata": metadata,
         }
 
     @staticmethod

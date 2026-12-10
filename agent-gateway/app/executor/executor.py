@@ -450,6 +450,33 @@ class ExecutionEngine:
 
                 progressed = True
 
+                # Handler 可以在执行中请求用户补充信息。此时必须立即
+                # 停止后续步骤，不能继续进入其他工具或最终生成模型。
+                if context.clarification_requested:
+
+                    clarification_question = (
+                        context.clarification_question
+                        or "需要进一步确认您的需求。"
+                    )
+
+                    for remaining_step in plan.steps:
+                        if remaining_step.status == StepStatus.PENDING:
+                            self._set_step_status(
+                                remaining_step,
+                                StepStatus.SKIPPED,
+                            )
+                            remaining_step.output_data = {
+                                "reason": "等待用户补充必要信息"
+                            }
+
+                    plan.need_clarification = True
+                    plan.clarification_question = (
+                        clarification_question
+                    )
+                    plan.status = PlanStatus.NEED_CLARIFICATION
+
+                    return plan
+
             # 如果这一轮没有任何 Step 可以推进，
             # 说明执行计划存在无法解决的状态。
             #

@@ -15,13 +15,72 @@
 import json
 import logging
 import re
-from typing import Any
+from typing import Annotated, Any, Literal, Union
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StringConstraints,
+    TypeAdapter,
+)
 
 from app.llm.deepseek import deepseek_client
 from app.planner.schemas import ExecutionStep, StepType
 
 
 logger = logging.getLogger(__name__)
+
+
+_NonEmptyDecisionText = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1),
+]
+
+
+class _ToolLoopFinalDecision(BaseModel):
+    """结束工具循环。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["final"]
+    in_your_plan: StrictBool = True
+
+
+class _ToolLoopCallDecision(BaseModel):
+    """请求发现并执行下一个工具。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["call_tool"]
+    in_your_plan: StrictBool = True
+    tool_query: _NonEmptyDecisionText
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    required_capabilities: list[str] = Field(default_factory=list)
+
+
+class _ToolLoopClarifyDecision(BaseModel):
+    """暂停执行并向用户询问缺失信息。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["clarify"]
+    in_your_plan: StrictBool = True
+    question: _NonEmptyDecisionText
+
+
+ToolLoopDecision = Annotated[
+    Union[
+        _ToolLoopFinalDecision,
+        _ToolLoopCallDecision,
+        _ToolLoopClarifyDecision,
+    ],
+    Field(discriminator="action"),
+]
+
+
+_TOOL_LOOP_DECISION_ADAPTER = TypeAdapter(ToolLoopDecision)
 
 
 class ToolLoopHandler:
@@ -68,6 +127,66 @@ class ToolLoopHandler:
             raise ValueError("Agent Loop 决策必须是 JSON 对象")
 
         return result
+
+    @staticmethod
+    def _validate_decision(decision: Any) -> dict:
+        """
+        按 action 校验 Tool Loop 决策。
+
+        除 action 外，每种动作只接受自身声明的字段，避免模型返回的
+        模糊或多余内容越过执行边界。
+        """
+
+        if not isinstance(decision, dict):
+            raise ValueError("Agent Loop 决策必须是 JSON 对象")
+
+        try:
+            validated = _TOOL_LOOP_DECISION_ADAPTER.validate_python(
+                decision
+            )
+        except Exception as exc:
+            raise ValueError(
+                "Agent Loop 返回了不合法的决策结构"
+            ) from exc
+
+        return validated.model_dump()
+
+    @staticmethod
+    def _step_is_out_of_plan(step: Any) -> bool:
+        """检查 Planner 首次工具步骤是否被明确禁止执行。"""
+
+        input_data = getattr(step, "input_data", None) or {}
+        in_your_plan = input_data.get("in_your_plan")
+
+        if in_your_plan is None:
+            return False
+
+        if not isinstance(in_your_plan, bool):
+            raise ValueError("in_your_plan 必须是布尔值")
+
+        return in_your_plan is False
+
+    @staticmethod
+    def _request_clarification(
+        context: Any,
+        question: str,
+    ) -> None:
+        """把动态澄清请求写入统一执行上下文。"""
+
+        request_method = getattr(
+            context,
+            "request_clarification",
+            None,
+        )
+
+        if callable(request_method):
+            request_method(question)
+            return
+
+        shared_data = getattr(context, "shared_data", None)
+
+        if isinstance(shared_data, dict):
+            shared_data["clarification_question"] = question
 
     # ========================================================
     # 2. 工具结果引用
@@ -350,12 +469,14 @@ class ToolLoopHandler:
 
 1. final
 {
-  "action": "final"
+  "action": "final",
+  "in_your_plan": true
 }
 
 2. call_tool
 {
   "action": "call_tool",
+  "in_your_plan": true,
   "tool_query": "描述下一项需要执行的工具任务",
   "arguments": {},
   "required_capabilities": []
@@ -364,6 +485,7 @@ class ToolLoopHandler:
 3. clarify
 {
   "action": "clarify",
+  "in_your_plan": true,
   "question": "需要向用户确认的问题"
 }
 
@@ -414,6 +536,9 @@ class ToolLoopHandler:
 13. 必须检查每次工具调用的 success 状态。
 14. 工具调用失败时，结合错误信息判断是否可以使用其他工具继续。
 15. 不得将工具失败结果当作有效业务数据。
+16. in_your_plan 表示下一动作是否仍属于用户原始目标和当前计划。
+17. 如果下一工具调用超出用户目标，必须设置 in_your_plan=false；
+    系统会在 Dispatcher 执行前停止该调用。
 """
 
         user_prompt = json.dumps(
@@ -441,20 +566,7 @@ class ToolLoopHandler:
             max_tokens=1200,
         )
 
-        decision = self._parse_json(response.content)
-
-        action = decision.get("action")
-
-        if action not in (
-            "final",
-            "call_tool",
-            "clarify",
-        ):
-            raise ValueError(
-                f"Agent Loop 返回了不支持的 action：{action}"
-            )
-
-        return decision
+        return self._parse_json(response.content)
 
     # ========================================================
     # 6. 工具调用指纹
@@ -510,6 +622,29 @@ class ToolLoopHandler:
             "failed_tool_calls": failed_count,
         }
 
+    @classmethod
+    def _build_loop_error_result(
+        cls,
+        tool_history: list[dict],
+        stop_reason: str,
+        error: Exception,
+    ) -> dict:
+        """安全终止循环，同时保留此前已经完成的工具结果。"""
+
+        result = cls._build_loop_result(
+            tool_history=tool_history,
+            stop_reason=stop_reason,
+            loop_status="failed",
+        )
+        result["success"] = False
+        result["has_loop_error"] = True
+        result["loop_error"] = {
+            "error": str(error),
+            "error_type": type(error).__name__,
+        }
+
+        return result
+
     # ========================================================
     # 8. Tool Loop 主流程
     # ========================================================
@@ -537,6 +672,15 @@ class ToolLoopHandler:
         tool_history: list[dict] = []
         fingerprints: set[str] = set()
         stop_reason = "completed"
+
+        # Planner 可以显式禁止首次工具步骤。该检查必须发生在第一次
+        # Dispatcher 调用之前。
+        if self._step_is_out_of_plan(step):
+            return self._build_loop_result(
+                tool_history=tool_history,
+                stop_reason="out_of_plan",
+                loop_status="stopped",
+            )
 
         # ----------------------------------------------------
         # 1. 执行 Planner 生成的第一个工具
@@ -570,12 +714,31 @@ class ToolLoopHandler:
 
         while len(tool_history) < self.max_tool_calls:
 
-            decision = await self._decide_next_action(
-                user_input=user_input,
-                tool_history=tool_history,
-            )
+            try:
+                decision = self._validate_decision(
+                    await self._decide_next_action(
+                        user_input=user_input,
+                        tool_history=tool_history,
+                    )
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Agent Loop 决策无效，安全停止后续工具调用：%s",
+                    type(exc).__name__,
+                )
+                return self._build_loop_error_result(
+                    tool_history=tool_history,
+                    stop_reason="invalid_decision",
+                    error=exc,
+                )
 
             action = decision["action"]
+
+            # 即使模型同时返回 call_tool，也必须先执行计划边界检查，
+            # 不能让超出用户目标的调用进入 Discovery 或 Dispatcher。
+            if decision["in_your_plan"] is False:
+                stop_reason = "out_of_plan"
+                break
 
             # ------------------------------------------------
             # 3. 完成任务
@@ -590,16 +753,20 @@ class ToolLoopHandler:
             # ------------------------------------------------
 
             if action == "clarify":
+                question = decision["question"].strip()
+
+                self._request_clarification(
+                    context,
+                    question,
+                )
+
                 result = self._build_loop_result(
                     tool_history=tool_history,
                     stop_reason="clarification",
                     loop_status="need_clarification",
                 )
 
-                result["clarification_question"] = (
-                    decision.get("question")
-                    or "需要进一步确认您的需求。"
-                )
+                result["clarification_question"] = question
 
                 return result
 
@@ -607,48 +774,29 @@ class ToolLoopHandler:
             # 5. 校验工具调用参数
             # ------------------------------------------------
 
-            query = str(
-                decision.get("tool_query") or ""
-            ).strip()
-
-            raw_arguments = decision.get("arguments")
-
-            if raw_arguments is None:
-                raw_arguments = {}
-
-            capabilities = (
-                decision.get("required_capabilities") or []
-            )
-
-            if not query:
-                raise ValueError(
-                    "Agent Loop 决策缺少 tool_query"
-                )
-
-            if not isinstance(raw_arguments, dict):
-                raise ValueError(
-                    "Agent Loop arguments 必须是 JSON 对象"
-                )
-
-            if (
-                not isinstance(capabilities, list)
-                or not all(
-                    isinstance(item, str)
-                    for item in capabilities
-                )
-            ):
-                raise ValueError(
-                    "Agent Loop required_capabilities 必须是字符串数组"
-                )
+            query = decision["tool_query"].strip()
+            raw_arguments = decision["arguments"]
+            capabilities = decision["required_capabilities"]
 
             # ------------------------------------------------
             # 6. 解析前序工具结果引用
             # ------------------------------------------------
 
-            arguments = self._resolve_argument_references(
-                raw_arguments,
-                tool_history,
-            )
+            try:
+                arguments = self._resolve_argument_references(
+                    raw_arguments,
+                    tool_history,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Agent Loop 工具参数引用无效，安全停止后续工具调用：%s",
+                    type(exc).__name__,
+                )
+                return self._build_loop_error_result(
+                    tool_history=tool_history,
+                    stop_reason="invalid_arguments",
+                    error=exc,
+                )
 
             # ------------------------------------------------
             # 7. 检查重复调用

@@ -55,6 +55,11 @@ class ExecutionContext:
         default_factory=list
     )
 
+    # Tool Loop 在执行过程中动态发现缺失信息时，通过这里请求
+    # ExecutionEngine 暂停剩余步骤并把计划切换为澄清状态。
+    clarification_requested: bool = False
+    clarification_question: Optional[str] = None
+
     def set_step_output(
         self,
         step_id: str,
@@ -89,3 +94,17 @@ class ExecutionContext:
             "step_id": step_id,
             "error": error,
         })
+
+    def request_clarification(
+        self,
+        question: str,
+    ) -> None:
+        """请求暂停当前执行计划并向用户澄清。"""
+
+        normalized_question = str(question).strip()
+
+        if not normalized_question:
+            raise ValueError("澄清问题不能为空")
+
+        self.clarification_requested = True
+        self.clarification_question = normalized_question

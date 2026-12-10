@@ -66,6 +66,66 @@ class AgentService:
     def __init__(self):
         self.clarification_manager = ClarificationManager()
 
+    async def _save_clarification_state(
+        self,
+        *,
+        session_id: str,
+        user_id: str,
+        original_message: str,
+        intent_name: str | None,
+        question: str,
+        known_parameters: dict | None = None,
+        required_capabilities: list | None = None,
+        session_context: dict | None = None,
+    ) -> dict:
+        """统一保存 Intent 或 Tool Loop 产生的澄清状态。"""
+
+        if session_context is None:
+            session_context = (
+                self.clarification_manager.build_initial_context(
+                    original_message=original_message,
+                    intent_name=intent_name,
+                    known_parameters=known_parameters or {},
+                    required_capabilities=(
+                        required_capabilities or []
+                    ),
+                )
+            )
+
+        pending_data = (
+            self.clarification_manager.build_pending_clarification(
+                question=question,
+                known_parameters=known_parameters or {},
+            )
+        )
+
+        async with AsyncSessionLocal() as session:
+            repository = AgentSessionRepository(session)
+
+            existing = await repository.get_by_session_id(
+                session_id=session_id,
+                user_id=user_id,
+            )
+
+            if existing is None:
+                await repository.create_session(
+                    user_id=user_id,
+                    session_id=session_id,
+                    context_data=session_context,
+                )
+
+            saved = await repository.save_clarification(
+                session_id=session_id,
+                user_id=user_id,
+                context_data=session_context,
+                pending_clarification=pending_data,
+            )
+
+            if saved is None:
+                raise RuntimeError("保存 Agent 澄清状态失败")
+
+        return session_context
+
     # ========================================================
     # 1. 创建当前请求的执行引擎
     # ========================================================
@@ -429,61 +489,26 @@ class AgentService:
                         or "需要进一步确认您的需求。"
                     )
 
-                    if session_context is None:
-
-                        session_context = (
-                            self.clarification_manager.build_initial_context(
-                                original_message=request.message,
-                                intent_name=intent_result.final_intent,
-                                known_parameters=(
-                                    fine.parameters
-                                    if fine is not None
-                                    else {}
-                                ),
-                                required_capabilities=(
-                                    fine.required_capabilities
-                                    if fine is not None
-                                    else []
-                                ),
-                            )
-                        )
-
-                    pending_data = (
-                        self.clarification_manager.build_pending_clarification(
+                    session_context = (
+                        await self._save_clarification_state(
+                            session_id=session_id,
+                            user_id=request.user_id,
+                            original_message=request.message,
+                            intent_name=intent_result.final_intent,
                             question=response_message,
                             known_parameters=(
                                 fine.parameters
                                 if fine is not None
                                 else {}
                             ),
+                            required_capabilities=(
+                                fine.required_capabilities
+                                if fine is not None
+                                else []
+                            ),
+                            session_context=session_context,
                         )
                     )
-
-                    async with AsyncSessionLocal() as session:
-
-                        repository = AgentSessionRepository(session)
-
-                        existing = (
-                            await repository.get_by_session_id(
-                                session_id=session_id,
-                                user_id=request.user_id,
-                            )
-                        )
-
-                        if existing is None:
-
-                            await repository.create_session(
-                                user_id=request.user_id,
-                                session_id=session_id,
-                                context_data=session_context,
-                            )
-
-                        await repository.save_clarification(
-                            session_id=session_id,
-                            user_id=request.user_id,
-                            context_data=session_context,
-                            pending_clarification=pending_data,
-                        )
 
                 elif is_clarification_reply:
 
@@ -671,6 +696,39 @@ class AgentService:
                             "user_id": request.user_id,
                             "session_id": session_id,
                         },
+                    )
+
+                # Tool Loop 可能在真实工具结果之后才发现缺失信息。
+                # 该状态必须与 Intent 阶段的澄清使用同一套 Session 机制。
+                if (
+                    execution_plan.status
+                    == PlanStatus.NEED_CLARIFICATION
+                    and not need_clarification
+                ):
+                    response_message = (
+                        execution_plan.clarification_question
+                        or "需要进一步确认您的需求。"
+                    )
+
+                    session_context = (
+                        await self._save_clarification_state(
+                            session_id=session_id,
+                            user_id=request.user_id,
+                            original_message=current_input,
+                            intent_name=intent_result.final_intent,
+                            question=response_message,
+                            known_parameters=(
+                                fine.parameters
+                                if fine is not None
+                                else {}
+                            ),
+                            required_capabilities=(
+                                fine.required_capabilities
+                                if fine is not None
+                                else []
+                            ),
+                            session_context=session_context,
+                        )
                     )
 
                 # --------------------------------------------------

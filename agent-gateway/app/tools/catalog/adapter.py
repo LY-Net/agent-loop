@@ -40,6 +40,34 @@ class MCPToolAdapter:
         self.tool_registry = tool_registry
         self.mcp_provider = mcp_provider
 
+    @staticmethod
+    def _is_read_only_tool(metadata: Dict[str, Any]) -> bool:
+        """
+        只有被 MCP 明确标记为只读的工具才能自动执行。
+
+        未提供注解或注解类型不正确时采取安全默认值：需要确认。
+        """
+
+        annotations = (metadata or {}).get("annotations")
+
+        if not isinstance(annotations, dict):
+            return False
+
+        read_only_hint = annotations.get(
+            "readOnlyHint",
+            annotations.get("read_only_hint"),
+        )
+
+        destructive_hint = annotations.get(
+            "destructiveHint",
+            annotations.get("destructive_hint"),
+        )
+
+        return (
+            read_only_hint is True
+            and destructive_hint is not True
+        )
+
     # =====================================================
     # 1. JSON Schema -> Python 类型
     # =====================================================
@@ -302,6 +330,27 @@ class MCPToolAdapter:
             tool.name,
         )
 
+        catalog_metadata = dict(tool.metadata or {})
+        read_only = self._is_read_only_tool(
+            catalog_metadata
+        )
+
+        runtime_metadata = dict(catalog_metadata)
+        runtime_metadata.update({
+            "provider_type": "mcp",
+            "tool_id": tool.tool_id,
+            "server_id": tool.server_id,
+            "server_name": server.name,
+            "remote_tool_name": tool.name,
+            "transport": transport,
+            "source_key": getattr(
+                tool,
+                "source_key",
+                None,
+            ),
+            "read_only": read_only,
+        })
+
         definition = ToolDefinition(
             name=registry_name,
             description=(
@@ -311,20 +360,8 @@ class MCPToolAdapter:
             input_model=input_model,
             handler=handler,
             capabilities=tool.capabilities or [],
-            requires_confirmation=False,
-            metadata={
-                "provider_type": "mcp",
-                "tool_id": tool.tool_id,
-                "server_id": tool.server_id,
-                "server_name": server.name,
-                "remote_tool_name": tool.name,
-                "transport": transport,
-                "source_key": getattr(
-                    tool,
-                    "source_key",
-                    None,
-                ),
-            },
+            requires_confirmation=not read_only,
+            metadata=runtime_metadata,
         )
 
         # -------------------------------------------------
