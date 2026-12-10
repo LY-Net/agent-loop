@@ -32,6 +32,10 @@ from app.planner.schemas import (
 from app.executor.executor import ExecutionEngine
 from app.executor.registry import ExecutorRegistry
 from app.executor.llm_handler import llm_generation_handler
+from app.executor.rag_handler import (
+    RagRetrievalHandler,
+    rag_retrieval_handler,
+)
 
 from app.observability.context import (
     set_execution_context,
@@ -55,6 +59,7 @@ from app.services.clarification_manager import (
 from app.tools.dispatcher import ToolDispatcher
 from app.tools.registry import ToolRegistry, tool_registry
 from app.tools.catalog.runtime import create_tool_runtime
+from app.rag.hybrid import RagHybridSearchService
 
 from app.executor.tool_loop import ToolLoopHandler
 
@@ -168,6 +173,13 @@ class AgentService:
         handler_registry.register(
             StepType.LLM_GENERATION,
             llm_generation_handler.handle,
+        )
+
+        # RAG_RETRIEVAL Handler。具体检索 Service 由请求上下文注入，
+        # 避免跨请求共享数据库 Session。
+        handler_registry.register(
+            StepType.RAG_RETRIEVAL,
+            rag_retrieval_handler.handle,
         )
 
         return ExecutionEngine(
@@ -298,6 +310,7 @@ class AgentService:
         request_id: str,
         trace_id: str,
         embedding_space_service=None,
+        embedding_space_registry=None,
     ) -> AgentChatResponse:
 
         session_id = request.session_id or str(uuid.uuid4())
@@ -648,12 +661,18 @@ class AgentService:
                     for step in execution_plan.steps
                 )
 
+                has_rag_retrieval = any(
+                    step.step_type == StepType.RAG_RETRIEVAL
+                    for step in execution_plan.steps
+                )
+
                 # 判断计划中是否包含暂未接入 Handler 的步骤。
                 unsupported_steps = [
                     step
                     for step in execution_plan.steps
                     if step.step_type not in (
                         StepType.TOOL_CALL,
+                        StepType.RAG_RETRIEVAL,
                         StepType.LLM_GENERATION,
                         StepType.CLARIFY,
                     )
@@ -682,37 +701,63 @@ class AgentService:
                         PlanStatus.NEED_CLARIFICATION
                     )
 
-                elif has_tool_call:
+                elif has_tool_call or has_rag_retrieval:
 
                     if embedding_space_service is None:
 
                         raise RuntimeError(
                             "当前请求没有注入 EmbeddingSpaceService，"
-                            "无法创建 Tool Runtime"
+                            "无法创建 RAG/Tool Runtime"
                         )
 
-                    # 每个请求使用独立 Tool Registry。
-                    runtime_registry = ToolRegistry()
+                    if (
+                        has_rag_retrieval
+                        and embedding_space_registry is None
+                    ):
+                        raise RuntimeError(
+                            "当前请求没有注入 EmbeddingSpaceRegistry，"
+                            "无法创建 RAG Runtime"
+                        )
 
-                    # 数据库 Session 与 Runtime 生命周期一致。
+                    # RAG 与 Tool Runtime 共享当前请求数据库 Session，
+                    # 但各自仍使用独立的业务 Space 和 Service。
                     async with AsyncSessionLocal() as execution_session:
+                        shared_data = {
+                            "user_id": request.user_id,
+                            "session_id": session_id,
+                        }
 
-                        runtime = create_tool_runtime(
-                            session=execution_session,
-                            embedding_space_service=embedding_space_service,
-                            tool_registry=runtime_registry,
-                        )
+                        if has_tool_call:
+                            runtime_registry = ToolRegistry()
+                            runtime = create_tool_runtime(
+                                session=execution_session,
+                                embedding_space_service=(
+                                    embedding_space_service
+                                ),
+                                tool_registry=runtime_registry,
+                            )
+                            shared_data[
+                                ToolDispatcher.RUNTIME_CONTEXT_KEY
+                            ] = runtime
+
+                        if has_rag_retrieval:
+                            rag_search_service = RagHybridSearchService(
+                                session=execution_session,
+                                embedding_space_service=(
+                                    embedding_space_service
+                                ),
+                                space_registry=embedding_space_registry,
+                            )
+                            shared_data[
+                                RagRetrievalHandler.RUNTIME_CONTEXT_KEY
+                            ] = rag_search_service
 
                         execution_plan = await engine.execute(
                             plan=execution_plan,
                             user_input=current_input,
                             run_id=run_id,
                             trace_id=trace_id,
-                            shared_data={
-                                ToolDispatcher.RUNTIME_CONTEXT_KEY: runtime,
-                                "user_id": request.user_id,
-                                "session_id": session_id,
-                            },
+                            shared_data=shared_data,
                         )
 
                 else:

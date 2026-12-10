@@ -28,7 +28,12 @@ class MockDispatcher:
 
 class MockToolLoop(ToolLoopHandler):
 
-    async def _decide_next_action(self, user_input, tool_history):
+    async def _decide_next_action(
+        self,
+        user_input,
+        tool_history,
+        knowledge_context=None,
+    ):
         # 验证 LLM 决策器收到的历史包含失败状态。
         assert tool_history[0]["success"] is False
         assert "模拟工具错误" in tool_history[0]["error"]

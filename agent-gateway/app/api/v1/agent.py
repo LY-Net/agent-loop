@@ -34,4 +34,7 @@ async def chat(
         embedding_space_service=(
             request.app.state.embedding_space_service
         ),
+        embedding_space_registry=(
+            request.app.state.embedding_space_registry
+        ),
     )

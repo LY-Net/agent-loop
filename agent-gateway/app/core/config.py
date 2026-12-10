@@ -34,6 +34,14 @@ class Settings(BaseSettings):
     TOOL_ERROR_MAX_CHARS: int = Field(default=4000, ge=256)
     MCP_REQUEST_TIMEOUT: float = Field(default=30.0, gt=0)
 
+    # Agent RAG execution
+    AGENT_RAG_TOP_K: int = Field(default=5, ge=1, le=20)
+    AGENT_RAG_MAX_CONTENT_CHARS: int = Field(
+        default=12_000,
+        ge=1000,
+    )
+    RAG_RETRIEVAL_TIMEOUT: float = Field(default=30.0, gt=0)
+
     # Embedding
     EMBEDDING_PROVIDER: str = "local_bge"  # 选择 Embedding Provide
 

@@ -55,7 +55,12 @@ class CityQueryInput(BaseModel):
 
 
 class FinalDecisionToolLoop(ToolLoopHandler):
-    async def _decide_next_action(self, user_input, tool_history):
+    async def _decide_next_action(
+        self,
+        user_input,
+        tool_history,
+        knowledge_context=None,
+    ):
         return {
             "action": "final",
             "in_your_plan": True,

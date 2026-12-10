@@ -69,6 +69,7 @@ class MockDecisionToolLoop(ToolLoopHandler):
         self,
         user_input,
         tool_history,
+        knowledge_context=None,
     ):
         if not self.decisions:
             raise AssertionError(

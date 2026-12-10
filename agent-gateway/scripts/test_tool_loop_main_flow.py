@@ -75,7 +75,12 @@ class MockDecisionLoop(ToolLoopHandler):
         )
         self.decisions = list(decisions)
 
-    async def _decide_next_action(self, user_input, tool_history):
+    async def _decide_next_action(
+        self,
+        user_input,
+        tool_history,
+        knowledge_context=None,
+    ):
         if not self.decisions:
             raise AssertionError("没有更多预设 Tool Loop 决策")
 
@@ -141,7 +146,11 @@ async def test_agent_service_wiring_and_two_tool_flow():
         },
     ]
 
-    async def decide_next_action(user_input, tool_history):
+    async def decide_next_action(
+        user_input,
+        tool_history,
+        knowledge_context=None,
+    ):
         return decisions.pop(0)
 
     tool_loop.dispatcher = dispatcher

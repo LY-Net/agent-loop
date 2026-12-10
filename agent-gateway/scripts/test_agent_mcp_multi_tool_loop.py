@@ -132,10 +132,15 @@ async def main():
             decisions = []
             original_decide = tool_loop._decide_next_action
 
-            async def record_decision(user_input, tool_history):
+            async def record_decision(
+                user_input,
+                tool_history,
+                knowledge_context=None,
+            ):
                 decision = await original_decide(
                     user_input=user_input,
                     tool_history=tool_history,
+                    knowledge_context=knowledge_context,
                 )
                 decisions.append(decision)
                 return decision
