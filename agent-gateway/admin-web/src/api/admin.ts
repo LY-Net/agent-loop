@@ -18,7 +18,11 @@ import type {
 
 export const adminApi = {
   session: () => api.get<AdminSession>('/admin/session').then(({ data }) => data),
-  chatWithAgent: (payload: { session_id: string | null; message: string; metadata?: JsonObject }) => api.post<AgentChatResponse>('/admin/agent/chat', payload).then(({ data }) => data),
+  chatWithAgent: (payload: { session_id: string | null; message: string; metadata?: JsonObject }) => api.post<AgentChatResponse>(
+    '/admin/agent/chat',
+    payload,
+    { timeout: 180_000 },
+  ).then(({ data }) => data),
   dashboard: (hours = 168) => api.get<DashboardData>('/admin/dashboard', { params: { hours } }).then(({ data }) => data),
   systemConfig: () => api.get<JsonObject>('/admin/system/config').then(({ data }) => data),
 
