@@ -19,12 +19,14 @@ from app.intent.schemas import (
     CoarseIntentResult,
     ExecutionMode,
     IntentCategory,
+    IntentCandidate,
     IntentEntity,
     IntentFineResult,
     IntentResult,
     IntentStatus,
     SecondaryIntent,
 )
+from app.llm.client import LLMResponse
 from app.planner.contract_validator import IntentPlanContractError
 from app.planner.planner import execution_planner
 from app.planner.schemas import ExecutionStep, StepType
@@ -77,6 +79,65 @@ def test_fine_result_normalization():
     assert fine.missing_parameters == ["region"]
     assert fine.required_capabilities == ["sales_query"]
     assert fine.clarification_question == "请补充以下必要信息：region。"
+
+
+async def test_fine_invalid_json_retries_once():
+    valid_json = """{
+        "primary_intent": "generate_annual_summary",
+        "intent_description": "根据知识库生成年度总结",
+        "confidence": 0.88,
+        "entities": [],
+        "parameters": {"year": 2026},
+        "missing_parameters": [],
+        "secondary_intents": [],
+        "required_capabilities": ["knowledge_retrieval"],
+        "execution_mode": "rag",
+        "need_rag": true,
+        "need_tool": false,
+        "need_clarification": false,
+        "clarification_question": null,
+        "reason": "需要使用已保存的个人资料"
+    }"""
+
+    class RepairingLLM:
+        def __init__(self):
+            self.responses = ["这不是 JSON", valid_json]
+            self.calls = []
+
+        async def chat(self, messages, temperature=0.2, max_tokens=None):
+            self.calls.append({
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            })
+            return LLMResponse(content=self.responses.pop(0))
+
+    llm = RepairingLLM()
+    recognizer = FineIntentRecognizer(llm)
+    result = await recognizer.recognize(
+        "2026年我的总结",
+        CoarseIntentResult(
+            category=IntentCategory.CONTENT_CREATION,
+            confidence=0.55,
+            need_fine=True,
+        ),
+    )
+
+    assert len(llm.calls) == 2
+    assert llm.calls[1]["temperature"] == 0.0
+    assert "上一条输出不是" in llm.calls[1]["messages"][-1]["content"]
+    assert result.execution_mode == ExecutionMode.RAG
+    assert result.need_rag is True
+    final_result = IntentEngine._build_final_result(
+        CoarseIntentResult(
+            category=IntentCategory.CONTENT_CREATION,
+            confidence=0.55,
+            need_fine=True,
+        ),
+        result,
+    )
+    assert final_result.status == IntentStatus.SUCCESS
+    assert final_result.need_clarification is False
 
 
 def test_missing_parameters_force_clarification():
@@ -279,9 +340,75 @@ async def test_intent_engine_without_trace_context_and_failure_fallback():
     assert failed.coarse.confidence == 0
 
 
+async def test_fine_failure_uses_safe_rag_or_clarification_fallback():
+    class StaticCoarseRecognizer:
+        def __init__(self, result):
+            self.result = result
+
+        async def recognize(self, user_input):
+            return self.result
+
+    class FailingFineRecognizer:
+        async def recognize(self, user_input, coarse_result):
+            raise RuntimeError("模拟精细意图 JSON 解析失败")
+
+    summary_coarse = CoarseIntentResult(
+        category=IntentCategory.CONTENT_CREATION,
+        candidates=[IntentCandidate(
+            intent_name="撰写年度个人总结",
+            description="根据个人资料生成2026年度总结",
+            confidence=0.55,
+        )],
+        confidence=0.55,
+        need_fine=True,
+    )
+    summary_engine = IntentEngine(
+        coarse_recognizer=StaticCoarseRecognizer(summary_coarse),
+        fine_recognizer=FailingFineRecognizer(),
+    )
+    summary_result = await summary_engine.recognize(
+        "2026年我的总结"
+    )
+
+    assert summary_result.status == IntentStatus.SUCCESS
+    assert summary_result.need_clarification is False
+    assert summary_result.fine is not None
+    assert summary_result.fine.need_rag is True
+    summary_plan = execution_planner.build_plan(
+        summary_result,
+        "2026年我的总结",
+    )
+    execution_plan_validator.validate(summary_result, summary_plan)
+    assert [step.step_type for step in summary_plan.steps] == [
+        StepType.RAG_RETRIEVAL,
+        StepType.LLM_GENERATION,
+    ]
+
+    query_coarse = CoarseIntentResult(
+        category=IntentCategory.DATA_QUERY,
+        confidence=0.9,
+        need_fine=True,
+    )
+    query_engine = IntentEngine(
+        coarse_recognizer=StaticCoarseRecognizer(query_coarse),
+        fine_recognizer=FailingFineRecognizer(),
+    )
+    query_result = await query_engine.recognize("查询销售额")
+    assert query_result.status == IntentStatus.UNCERTAIN
+    assert query_result.need_clarification is True
+    query_plan = execution_planner.build_plan(
+        query_result,
+        "查询销售额",
+    )
+    assert query_plan.steps[0].step_type == StepType.CLARIFY
+
+
 async def main():
     test_fine_result_normalization()
     print("[PASS] 精细意图模式与缺失参数归一")
+
+    await test_fine_invalid_json_retries_once()
+    print("[PASS] 精细意图非法 JSON 自动修复重试")
 
     test_missing_parameters_force_clarification()
     print("[PASS] 缺失必要参数强制进入澄清")
@@ -297,6 +424,9 @@ async def main():
 
     await test_intent_engine_without_trace_context_and_failure_fallback()
     print("[PASS] Intent Engine 无 Trace 运行与失败结果收敛")
+
+    await test_fine_failure_uses_safe_rag_or_clarification_fallback()
+    print("[PASS] 精细意图失败安全降级为 RAG 或澄清")
 
     print("\nINTENT / PLANNER CONTRACTS: ALL TESTS PASSED")
 

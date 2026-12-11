@@ -7,7 +7,9 @@ from app.observability.recorder import (
 from app.observability.context import trace_id_var, run_id_var
 from app.intent.schemas import (
     CoarseIntentResult,
+    ExecutionMode,
     IntentCategory,
+    IntentFineResult,
     IntentStatus,
     IntentResult,
 )
@@ -38,6 +40,20 @@ class IntentEngine:
         IntentCategory.GENERAL,
         IntentCategory.KNOWLEDGE_QA,
     }
+
+    RAG_FALLBACK_HINTS = (
+        "知识库",
+        "文档",
+        "资料",
+        "记录",
+        "内部",
+        "我的",
+        "我们",
+        "年度",
+        "年终",
+        "总结",
+        "历史",
+    )
 
     def __init__(
         self,
@@ -146,6 +162,12 @@ class IntentEngine:
             fine_result.need_clarification
             or bool(missing_parameters)
         )
+        safe_rag_resolution = (
+            fine_result.need_rag
+            and not fine_result.need_tool
+            and fine_result.confidence
+            >= IntentEngine.FINAL_CONFIDENCE_THRESHOLD
+        )
 
         if need_clarification:
             status = IntentStatus.NEED_CLARIFICATION
@@ -153,6 +175,7 @@ class IntentEngine:
         elif (
             total_confidence
             < IntentEngine.FINAL_CONFIDENCE_THRESHOLD
+            and not safe_rag_resolution
         ):
             status = IntentStatus.UNCERTAIN
 
@@ -186,6 +209,81 @@ class IntentEngine:
             total_confidence=total_confidence,
             need_clarification=need_clarification,
             clarification_question=clarification_question,
+        )
+
+    @classmethod
+    def _build_fine_failure_fallback(
+        cls,
+        user_input: str,
+        coarse_result: CoarseIntentResult,
+        error: Exception,
+    ) -> IntentResult:
+        """精识别不可用时只执行安全的 RAG 降级，否则请求澄清。"""
+
+        candidate = (
+            coarse_result.candidates[0]
+            if coarse_result.candidates
+            else None
+        )
+        final_intent = (
+            candidate.intent_name
+            if candidate is not None
+            else coarse_result.category.value
+        )
+        should_use_rag = (
+            coarse_result.category == IntentCategory.KNOWLEDGE_QA
+            or (
+                coarse_result.category in {
+                    IntentCategory.CONTENT_CREATION,
+                    IntentCategory.DATA_ANALYSIS,
+                    IntentCategory.GENERAL,
+                }
+                and any(
+                    hint in user_input
+                    for hint in cls.RAG_FALLBACK_HINTS
+                )
+            )
+        )
+
+        if should_use_rag:
+            fine = IntentFineResult(
+                primary_intent=(
+                    f"{coarse_result.category.value}_rag_fallback"
+                ),
+                intent_description=(
+                    candidate.description
+                    if candidate is not None
+                    else "检索知识库并回答用户问题"
+                ),
+                confidence=coarse_result.confidence,
+                required_capabilities=["knowledge_retrieval"],
+                execution_mode=ExecutionMode.RAG,
+                need_rag=True,
+                reason=(
+                    "精细意图识别不可用，基于粗粒度分类和知识型关键词"
+                    f"安全降级为 RAG；error_type={type(error).__name__}"
+                ),
+            )
+            return IntentResult(
+                status=IntentStatus.SUCCESS,
+                coarse=coarse_result,
+                fine=fine,
+                final_intent=fine.primary_intent,
+                total_confidence=coarse_result.confidence,
+                need_clarification=False,
+            )
+
+        return IntentResult(
+            status=IntentStatus.UNCERTAIN,
+            coarse=coarse_result,
+            fine=None,
+            final_intent=final_intent,
+            total_confidence=coarse_result.confidence,
+            need_clarification=True,
+            clarification_question=(
+                "我暂时无法确定该请求需要使用的数据或执行方式。"
+                "请补充数据来源、期望结果或需要调用的能力。"
+            ),
         )
 
 
@@ -292,30 +390,58 @@ class IntentEngine:
 
                 # 第二阶段：判断是否需要精细识别
                 if self._should_run_fine(coarse_result):
+                    try:
+                        async with observe_span(
+                            span_name="intent_fine",
+                            span_type="llm",
+                            input_data={
+                                "category": coarse_result.category.value,
+                                "input_length": len(user_input),
+                            },
+                        ) as fine_span:
 
-                    async with observe_span(
-                        span_name="intent_fine",
-                        span_type="llm",
-                        input_data={
-                            "category": coarse_result.category.value,
-                            "input_length": len(user_input),
-                        },
-                    ) as fine_span:
-
-                        fine_result = (
-                            await self.fine_recognizer.recognize(
-                                user_input=user_input,
-                                coarse_result=coarse_result,
+                            fine_result = (
+                                await self.fine_recognizer.recognize(
+                                    user_input=user_input,
+                                    coarse_result=coarse_result,
+                                )
                             )
-                        )
 
-                        fine_output = self._fine_output(
-                            fine_result
-                        )
+                            fine_output = self._fine_output(
+                                fine_result
+                            )
 
-                        fine_span.set_output(
-                            fine_output
+                            fine_span.set_output(
+                                fine_output
+                            )
+
+                    except Exception as exc:
+                        logger.warning(
+                            "精细意图识别失败，进入安全降级: error_type=%s",
+                            type(exc).__name__,
                         )
+                        final_result = self._build_fine_failure_fallback(
+                            user_input,
+                            coarse_result,
+                            exc,
+                        )
+                        fallback_output = self._final_output(
+                            final_result
+                        )
+                        intent_span.set_output(fallback_output)
+                        await self._safe_record_event(
+                            event_type="intent.fine.fallback",
+                            event_data={
+                                **fallback_output,
+                                "error_type": type(exc).__name__,
+                                "execution_mode": (
+                                    final_result.fine.execution_mode.value
+                                    if final_result.fine is not None
+                                    else "clarification"
+                                ),
+                            },
+                        )
+                        return final_result
 
                     await self._safe_record_event(
                         event_type="intent.fine.completed",

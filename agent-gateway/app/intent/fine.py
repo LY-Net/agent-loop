@@ -130,6 +130,8 @@ planning：需要先制定多步骤执行计划。
 - 如果用户的任务目标明确，只是执行环境或工具尚未接入，不应因此追问用户。
 - 如果缺少的信息会直接影响任务执行，才需要追问。
 - 不要把所有复杂请求都归类为 planning。
+- 当用户询问“我的总结”、个人历史、内部资料，或请求依赖已保存的
+  文档/知识条目时，应优先使用 rag 检索，不要要求用户重复粘贴知识库内容。
 
 三、参数提取规则
 
@@ -295,6 +297,25 @@ class FineIntentRecognizer:
 
         return normalized
 
+    @classmethod
+    def _parse_result(cls, content: str) -> IntentFineResult:
+        """解析、归一并校验一次模型响应。"""
+
+        raw_result = cls._normalize_raw_result(
+            cls._extract_json(content)
+        )
+        result = IntentFineResult.model_validate(raw_result)
+
+        if (
+            result.need_clarification
+            and not result.clarification_question
+        ):
+            raise ValueError(
+                "需要澄清时必须提供 clarification_question"
+            )
+
+        return result
+
     async def recognize(
         self,
         user_input: str,
@@ -362,19 +383,35 @@ class FineIntentRecognizer:
                 max_tokens=1200,
             )
 
-            raw_result = self._normalize_raw_result(
-                self._extract_json(response.content)
-            )
-
-            result = IntentFineResult.model_validate(raw_result)
-
-            # 对追问字段做基本一致性校验
-            if (
-                result.need_clarification
-                and not result.clarification_question
-            ):
-                raise ValueError(
-                    "需要澄清时必须提供 clarification_question"
+            try:
+                result = self._parse_result(response.content)
+            except (ValidationError, ValueError) as first_error:
+                logger.warning(
+                    "精细意图首次输出无效，执行一次 JSON 修复重试: %s",
+                    type(first_error).__name__,
+                )
+                repair_messages = [
+                    *messages,
+                    {
+                        "role": "assistant",
+                        "content": response.content,
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            "上一条输出不是符合约定结构的合法 JSON。"
+                            "请重新分析并只返回一个合法 JSON 对象，"
+                            "不要使用 Markdown，也不要添加任何解释。"
+                        ),
+                    },
+                ]
+                repaired_response = await self.llm_client.chat(
+                    messages=repair_messages,
+                    temperature=0.0,
+                    max_tokens=1200,
+                )
+                result = self._parse_result(
+                    repaired_response.content
                 )
 
             logger.info(
