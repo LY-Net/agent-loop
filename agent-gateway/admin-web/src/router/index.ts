@@ -12,6 +12,7 @@ const router = createRouter({
       redirect: '/dashboard',
       children: [
         { path: 'dashboard', name: 'dashboard', component: () => import('@/views/DashboardView.vue'), meta: { title: '运行总览' } },
+        { path: 'chat', name: 'chat', component: () => import('@/views/AgentChatView.vue'), meta: { title: 'Agent 对话' } },
         { path: 'traces', name: 'traces', component: () => import('@/views/TracesView.vue'), meta: { title: '链路追踪' } },
         { path: 'evaluations', name: 'evaluations', component: () => import('@/views/EvaluationsView.vue'), meta: { title: '评测中心' } },
         { path: 'tools', name: 'tools', component: () => import('@/views/ToolsView.vue'), meta: { title: '工具管理' } },

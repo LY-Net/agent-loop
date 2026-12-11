@@ -2,6 +2,7 @@
 import { Refresh, Search } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 
 import { adminApi } from '@/api/admin'
 import { getApiError } from '@/api/client'
@@ -12,6 +13,7 @@ import type { TraceDetail, TraceListItem } from '@/types/admin'
 import { formatDuration, formatTime } from '@/utils/format'
 
 const loading = ref(false)
+const route = useRoute()
 const detailLoading = ref(false)
 const drawer = ref(false)
 const rows = ref<TraceListItem[]>([])
@@ -46,15 +48,22 @@ function reset() {
   load()
 }
 async function openDetail(row: TraceListItem) {
+  await openTrace(row.trace_id)
+}
+async function openTrace(traceId: string) {
   drawer.value = true
   detailLoading.value = true
   detail.value = undefined
-  try { detail.value = await adminApi.trace(row.trace_id) }
+  try { detail.value = await adminApi.trace(traceId) }
   catch (error) { ElMessage.error(getApiError(error)) }
   finally { detailLoading.value = false }
 }
 
-onMounted(load)
+onMounted(async () => {
+  await load()
+  const traceId = route.query.trace_id
+  if (typeof traceId === 'string' && traceId) await openTrace(traceId)
+})
 </script>
 
 <template>

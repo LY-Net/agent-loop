@@ -7,6 +7,7 @@ const state = reactive({
   checked: false,
   authenticated: false,
   authEnabled: false,
+  role: 'super_admin' as 'super_admin',
   environment: '',
 })
 
@@ -15,6 +16,7 @@ async function checkSession(): Promise<boolean> {
     const session = await adminApi.session()
     state.authenticated = session.authenticated
     state.authEnabled = session.auth_enabled
+    state.role = session.role
     state.environment = session.environment
     return true
   } catch {

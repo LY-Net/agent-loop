@@ -10,7 +10,18 @@ export interface PageResponse<T> {
 export interface AdminSession {
   authenticated: boolean
   auth_enabled: boolean
+  role: 'super_admin'
   environment: string
+}
+
+export interface AgentChatResponse {
+  success: boolean
+  request_id: string
+  trace_id: string
+  session_id: string
+  message: string
+  data: JsonObject | null
+  error: string | null
 }
 
 export interface DashboardData {

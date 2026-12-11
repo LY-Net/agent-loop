@@ -64,3 +64,11 @@ class AdminRagDocumentListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class AdminAgentChatRequest(BaseModel):
+    """单一超级管理员从控制台发起的 Agent 对话。"""
+
+    session_id: str | None = Field(default=None, max_length=128)
+    message: str = Field(min_length=1, max_length=10_000)
+    metadata: dict[str, Any] = Field(default_factory=dict)

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {
-  Aim, Collection, DataAnalysis, Expand, Fold, Grid, Menu as MenuIcon, Setting, SwitchButton,
+  Aim, ChatDotRound, Collection, DataAnalysis, Expand, Fold, Grid, Menu as MenuIcon, Setting, SwitchButton,
 } from '@element-plus/icons-vue'
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -12,6 +12,7 @@ const router = useRouter()
 const collapsed = ref(false)
 const menu = [
   { path: '/dashboard', label: '运行总览', icon: Grid },
+  { path: '/chat', label: 'Agent 对话', icon: ChatDotRound },
   { path: '/traces', label: '链路追踪', icon: Aim },
   { path: '/evaluations', label: '评测中心', icon: DataAnalysis },
   { path: '/tools', label: '工具管理', icon: MenuIcon },
@@ -41,7 +42,7 @@ function logout() {
       <header class="topbar">
         <button class="collapse-button" @click="collapsed = !collapsed"><el-icon><component :is="collapsed ? Expand : Fold" /></el-icon></button>
         <div><span class="eyebrow">AGENT OPERATIONS</span><h2>{{ title }}</h2></div>
-        <div class="topbar__right"><el-tag size="small" effect="plain">{{ auth.state.environment || 'unknown' }}</el-tag><el-button text :icon="SwitchButton" @click="logout">退出</el-button></div>
+        <div class="topbar__right"><el-tag size="small" type="primary" effect="light">超级管理员</el-tag><el-tag size="small" effect="plain">{{ auth.state.environment || 'unknown' }}</el-tag><el-button text :icon="SwitchButton" @click="logout">退出</el-button></div>
       </header>
       <main class="content"><router-view /></main>
     </section>

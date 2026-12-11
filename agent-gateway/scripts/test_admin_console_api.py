@@ -13,10 +13,13 @@ from app.api.v1.admin import router as admin_router
 from app.api.v1.traces import router as trace_router
 from app.core.config import settings
 from app.db.session import AsyncSessionLocal, get_db
+from app.middleware.trace import TraceMiddleware
 from app.models.evaluation import EvaluationDataset, EvaluationRun
 from app.models.observability import AgentRun, AgentSpan, AgentTrace
 from app.models.rag import RagDocument
 from app.models.tool_catalog import CatalogTool, ToolServer
+from app.schemas.agent import AgentChatResponse
+from app.services.agent_service import agent_service
 
 
 async def create_fixtures(suffix: str) -> dict[str, str]:
@@ -180,9 +183,29 @@ async def main():
     suffix = uuid.uuid4().hex[:10]
     ids = await create_fixtures(suffix)
     original_token = settings.ADMIN_API_TOKEN
+    original_chat = agent_service.chat
     settings.ADMIN_API_TOKEN = "admin-console-test-token"
 
+    async def fake_admin_chat(**kwargs):
+        chat_request = kwargs["request"]
+        assert chat_request.user_id == "super-admin"
+        assert chat_request.metadata["source"] == "admin_console"
+        assert chat_request.metadata["admin_role"] == "super_admin"
+        return AgentChatResponse(
+            success=True,
+            request_id=kwargs["request_id"],
+            trace_id=kwargs["trace_id"],
+            session_id=chat_request.session_id or "admin-chat-session",
+            message="admin-agent-response",
+            data={"execution_status": "completed"},
+        )
+
+    agent_service.chat = fake_admin_chat
+
     test_app = FastAPI()
+    test_app.add_middleware(TraceMiddleware)
+    test_app.state.embedding_space_service = object()
+    test_app.state.embedding_space_registry = object()
     test_app.include_router(trace_router)
     test_app.include_router(admin_router)
     test_app.dependency_overrides[get_db] = override_db
@@ -194,6 +217,11 @@ async def main():
         ) as client:
             unauthorized = await client.get("/admin/session")
             assert unauthorized.status_code == 401
+            unauthorized_chat = await client.post(
+                "/admin/agent/chat",
+                json={"message": "unauthorized"},
+            )
+            assert unauthorized_chat.status_code == 401
 
             headers = {
                 "Authorization": "Bearer admin-console-test-token"
@@ -204,6 +232,20 @@ async def main():
             )
             assert session_response.status_code == 200
             assert session_response.json()["auth_enabled"] is True
+            assert session_response.json()["role"] == "super_admin"
+
+            admin_chat = await client.post(
+                "/admin/agent/chat",
+                headers=headers,
+                json={
+                    "session_id": "admin-chat-session",
+                    "message": "hello agent",
+                    "metadata": {"channel": "console"},
+                },
+            )
+            assert admin_chat.status_code == 200, admin_chat.text
+            assert admin_chat.json()["message"] == "admin-agent-response"
+            assert admin_chat.json()["session_id"] == "admin-chat-session"
 
             dashboard = await client.get(
                 "/admin/dashboard?hours=24",
@@ -270,6 +312,7 @@ async def main():
 
         print("[PASS] 管理后台鉴权与聚合 API 测试通过")
     finally:
+        agent_service.chat = original_chat
         settings.ADMIN_API_TOKEN = original_token
         await cleanup(ids)
 

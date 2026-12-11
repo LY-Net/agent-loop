@@ -1,7 +1,7 @@
 """管理后台聚合、配置和资源列表 API。"""
 
 from datetime import datetime, timedelta, timezone
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,11 +15,14 @@ from app.models.observability import AgentSpan, AgentTrace
 from app.models.rag import RagChunk, RagDocument
 from app.models.tool_catalog import CatalogTool, ToolServer
 from app.schemas.admin import (
+    AdminAgentChatRequest,
     AdminRagDocumentItem,
     AdminRagDocumentListResponse,
     AdminToolListItem,
     AdminToolListResponse,
 )
+from app.schemas.agent import AgentChatRequest, AgentChatResponse
+from app.services.agent_service import agent_service
 from app.tools.catalog.service import ToolCatalogService
 
 
@@ -59,8 +62,41 @@ async def get_admin_session():
     return {
         "authenticated": True,
         "auth_enabled": admin_auth_enabled(),
+        "role": "super_admin",
         "environment": settings.APP_ENV,
     }
+
+
+@router.post("/agent/chat", response_model=AgentChatResponse)
+async def chat_with_agent(
+    payload: AdminAgentChatRequest,
+    request: Request,
+):
+    """以固定超级管理员身份调用 Agent，避免前端伪造用户身份。"""
+
+    metadata = {
+        **payload.metadata,
+        "source": "admin_console",
+        "admin_role": "super_admin",
+    }
+    chat_request = AgentChatRequest(
+        user_id="super-admin",
+        session_id=payload.session_id,
+        message=payload.message,
+        metadata=metadata,
+    )
+
+    return await agent_service.chat(
+        request=chat_request,
+        request_id=request.state.request_id,
+        trace_id=request.state.trace_id,
+        embedding_space_service=(
+            request.app.state.embedding_space_service
+        ),
+        embedding_space_registry=(
+            request.app.state.embedding_space_registry
+        ),
+    )
 
 
 @router.get("/dashboard")
