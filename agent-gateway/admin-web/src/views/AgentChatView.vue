@@ -29,11 +29,34 @@ interface StoredConversation {
 }
 
 const STORAGE_KEY = 'agent-gateway-admin-conversation'
+
+function createUuid(): string {
+  const cryptoApi = globalThis.crypto
+
+  if (typeof cryptoApi?.randomUUID === 'function') {
+    return cryptoApi.randomUUID()
+  }
+
+  const bytes = new Uint8Array(16)
+  if (typeof cryptoApi?.getRandomValues === 'function') {
+    cryptoApi.getRandomValues(bytes)
+  } else {
+    for (let index = 0; index < bytes.length; index += 1) {
+      bytes[index] = Math.floor(Math.random() * 256)
+    }
+  }
+
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const value = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+  return `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20)}`
+}
+
 const router = useRouter()
 const input = ref('')
 const sending = ref(false)
 const composing = ref(false)
-const sessionId = ref<string>(crypto.randomUUID())
+const sessionId = ref<string>(createUuid())
 const messages = ref<ChatMessage[]>([])
 const scrollRoot = ref<HTMLElement>()
 const suggestions = [
@@ -74,7 +97,7 @@ async function send(preset?: string) {
   if (!content || sending.value) return
 
   messages.value.push({
-    id: crypto.randomUUID(),
+    id: createUuid(),
     role: 'user',
     content,
     createdAt: new Date().toISOString(),
@@ -92,7 +115,7 @@ async function send(preset?: string) {
     })
     sessionId.value = response.session_id
     messages.value.push({
-      id: crypto.randomUUID(),
+      id: createUuid(),
       role: 'assistant',
       content: response.message || response.error || 'Agent 未返回文本内容。',
       createdAt: new Date().toISOString(),
@@ -103,7 +126,7 @@ async function send(preset?: string) {
     })
   } catch (error) {
     messages.value.push({
-      id: crypto.randomUUID(),
+      id: createUuid(),
       role: 'assistant',
       content: `调用失败：${getApiError(error)}`,
       createdAt: new Date().toISOString(),
@@ -129,7 +152,7 @@ async function newConversation() {
       await ElMessageBox.confirm('新建对话会清除当前浏览器中的消息记录，是否继续？', '新建对话', { type: 'warning' })
     } catch { return }
   }
-  sessionId.value = crypto.randomUUID()
+  sessionId.value = createUuid()
   messages.value = []
   input.value = ''
   persist()
